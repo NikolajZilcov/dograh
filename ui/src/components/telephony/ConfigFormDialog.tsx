@@ -139,7 +139,10 @@ export function ConfigFormDialog({
 
   // Fetch provider metadata once when the dialog opens.
   useEffect(() => {
-    if (!open || !user) return;
+    if (!open || !user) {
+      setValues({});
+      return;
+    }
     let cancelled = false;
     (async () => {
       const token = await getAccessToken();
@@ -221,7 +224,7 @@ export function ConfigFormDialog({
               // A provider that only receives calls is never the outbound
               // default, whatever the (hidden) switch was left at.
               is_default_outbound:
-                currentProvider.supports_outbound === false ? false : isDefault,
+                currentProvider.supports_outbound === false || currentProvider.setup_actions ? false : isDefault,
               config: configPayload,
             },
           },
@@ -317,7 +320,7 @@ export function ConfigFormDialog({
             )}
           </div>
 
-          {!isEdit && currentProvider?.supports_outbound !== false && (
+          {!isEdit && !currentProvider?.setup_actions && currentProvider?.supports_outbound !== false && (
             <div className="flex items-center justify-between rounded border p-3">
               <div>
                 <Label className="text-sm">Set as default for outbound calls</Label>
@@ -480,7 +483,7 @@ function FieldInput({ field, value, onChange, isEdit }: FieldInputProps) {
       placeholder={placeholder}
       value={(value as string) ?? ""}
       onChange={(e) => onChange(e.target.value)}
-      autoComplete={field.sensitive ? "current-password" : undefined}
+      autoComplete={field.sensitive ? "off" : undefined}
     />
   );
 }

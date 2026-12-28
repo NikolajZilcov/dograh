@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 
 import { PhoneCallDialog } from './PhoneCallDialog';
 
-const mocks = vi.hoisted(() => ({ call: vi.fn(), dismissed: false, markAction: vi.fn() }));
+const mocks = vi.hoisted(() => ({ call: vi.fn(), configs: vi.fn(), numbers: vi.fn(), dismissed: false, markAction: vi.fn() }));
 vi.mock('react-international-phone/style.css', () => ({}));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
 vi.mock('posthog-js', () => ({ default: { capture: vi.fn() } }));
@@ -17,15 +17,45 @@ vi.mock('@/components/model-connections/DograhAccountConnect', () => ({
 }));
 vi.mock('@/client/sdk.gen', () => ({
     getPreferencesApiV1OrganizationsPreferencesGet: async () => ({ data: { test_phone_number: 'SIP/test' } }),
-    listTelephonyConfigurationsApiV1OrganizationsTelephonyConfigsGet: async () => ({ data: { configurations: [{ id: 3, name: 'SIP trunk', provider: 'sip', is_ready_for_outbound: true }] } }),
-    listPhoneNumbersApiV1OrganizationsTelephonyConfigsConfigIdPhoneNumbersGet: async () => ({ data: { phone_numbers: [] } }),
+    listTelephonyConfigurationsApiV1OrganizationsTelephonyConfigsGet: mocks.configs,
+    listPhoneNumbersApiV1OrganizationsTelephonyConfigsConfigIdPhoneNumbersGet: mocks.numbers,
+    getTelephonyProvidersMetadataApiV1OrganizationsTelephonyProvidersMetadataGet: async () => ({
+        data: { providers: [
+            { display_name: 'DIDWW', setup_actions: 'didww' },
+            { display_name: 'Twilio' },
+            { display_name: 'Inbound only', supports_outbound: false },
+            { display_name: 'SIP connector', connectivity: 'sip' },
+        ] },
+    }),
     initiateCallApiV1TelephonyInitiateCallPost: mocks.call,
 }));
+
+const ready = { id: 3, name: 'SIP trunk', provider: 'sip', is_ready_for_outbound: true };
+const setupOnly = { id: 4, name: 'DIDWW', provider: 'didww', setup_actions: 'didww', is_default_outbound: true, is_ready_for_outbound: false };
 
 beforeEach(() => {
     vi.clearAllMocks();
     mocks.dismissed = false;
+    mocks.configs.mockResolvedValue({ data: { configurations: [ready] } });
+    mocks.numbers.mockResolvedValue({ data: { phone_numbers: [] } });
     mocks.call.mockResolvedValue({ data: { message: 'Call initiated' } });
+});
+
+it('recommends only outbound API providers when the only account is setup-only', async () => {
+    mocks.configs.mockResolvedValue({ data: { configurations: [setupOnly] } });
+    render(<PhoneCallDialog open onOpenChange={vi.fn()} workflowId={41} user={{ id: '1' }} />);
+    const prompt = await screen.findByText(/Open an account with Twilio,/);
+    expect(prompt.textContent).not.toMatch(/DIDWW|Inbound only|SIP connector/);
+    expect(screen.queryByRole('button', { name: 'Start Call' })).toBeNull();
+    expect(mocks.numbers).not.toHaveBeenCalled();
+});
+
+it('loads caller IDs only for a callable account, even with a setup-only default', async () => {
+    mocks.configs.mockResolvedValue({ data: { configurations: [setupOnly, ready] } });
+    render(<PhoneCallDialog open onOpenChange={vi.fn()} workflowId={41} user={{ id: '1' }} />);
+    await screen.findByRole('button', { name: 'Start Call' });
+    expect(mocks.numbers).toHaveBeenCalledOnce();
+    expect(mocks.numbers).toHaveBeenCalledWith({ path: { config_id: ready.id } });
 });
 
 it('waits for Start Call before showing model setup and preserves the destination', async () => {

@@ -183,6 +183,18 @@ gate the Phone Call button. Step descriptions are shown verbatim to customers
 and the first blocking one becomes the error text on a rejected call, so write
 them as instructions, not diagnostics.
 
+When agent assignment alone does not establish inbound reachability, pass
+`ready_for_inbound=False` to `from_steps` until calls can be received. MCP
+excludes those numbers from its reachability check. Leaving it unset preserves
+the usual active-number and active-configuration checks.
+
+For setup-only providers such as DIDWW, `ProviderSpec.setup_actions` selects
+provider-specific setup instead of webhook instructions. The UI also excludes
+these configurations from outbound phone and campaign choices. Keep carrier
+changes behind explicit actions in the provider's `routes.py`, not number sync
+or agent assignment. Use `db_client.telephony_setup` for locked selections and
+credential checkpoints.
+
 ### Managed provisioning (`managed_provisioning`)
 
 For a provider Dograh provisions for every organization — Cloudonix everywhere,

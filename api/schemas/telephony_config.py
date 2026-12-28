@@ -22,6 +22,7 @@ from api.services.telephony.providers.cloudonix.config import (
 from api.services.telephony.providers.dial.config import (
     DialConfigurationRequest,
 )
+from api.services.telephony.providers.didww.config import DidwwConfigurationRequest
 from api.services.telephony.providers.exotel.config import (
     ExotelConfigurationRequest,
 )
@@ -56,6 +57,7 @@ TelephonyConfigRequest = Annotated[
         ARIConfigurationRequest,
         CloudonixConfigurationRequest,
         DialConfigurationRequest,
+        DidwwConfigurationRequest,
         ExotelConfigurationRequest,
         PlivoConfigurationRequest,
         TelnyxConfigurationRequest,
@@ -106,6 +108,7 @@ class TelephonyConfigurationListItem(BaseModel):
     # account apart from a bring-your-own-SIP connection without a second
     # request and without a hardcoded provider list of their own.
     connectivity: ProviderConnectivity = "api"
+    setup_actions: str | None = None
     is_default_outbound: bool
     inactive: bool = False
     inactive_since: datetime | None = None
@@ -168,6 +171,7 @@ class TelephonyConfigurationDetail(BaseModel):
     name: str
     provider: str
     connectivity: ProviderConnectivity = "api"
+    setup_actions: str | None = None
     is_default_outbound: bool
     inactive: bool = False
     inactive_since: datetime | None = None

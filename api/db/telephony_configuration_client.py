@@ -5,17 +5,20 @@ Each row represents one provider account that an organization has connected
 ``OrganizationConfiguration(TELEPHONY_CONFIGURATION)`` storage.
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
 from sqlalchemy import func, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.future import select
 
 from api.db.base_client import BaseDBClient
 from api.db.models import CampaignModel, OrganizationModel, TelephonyConfigurationModel
 from api.db.telephony_phone_number_client import has_open_rentals
+from api.db.telephony_setup import SetupScope, TelephonySetup, TelephonySetupUnavailable
 
 
 class TelephonyConfigurationInUseError(Exception):
@@ -27,6 +30,26 @@ class TelephonyConfigurationConflictError(Exception):
 
 
 class TelephonyConfigurationClient(BaseDBClient):
+    @asynccontextmanager
+    async def telephony_setup(
+        self,
+        organization_id: int,
+        config_id: int,
+        *,
+        provider: str,
+        scope: SetupScope,
+        number_id: int | None,
+    ) -> AsyncIterator[TelephonySetup]:
+        try:
+            async with self.async_session() as session:
+                setup = TelephonySetup(
+                    session, organization_id, config_id, provider, scope, number_id
+                )
+                await setup.lock_selection()
+                yield setup
+        except SQLAlchemyError:
+            raise TelephonySetupUnavailable() from None
+
     async def list_telephony_configurations(
         self, organization_id: int
     ) -> List[TelephonyConfigurationModel]:
@@ -334,10 +357,21 @@ class TelephonyConfigurationClient(BaseDBClient):
         organization_id: int,
         name: Optional[str] = None,
         credentials: Optional[Dict[str, Any]] = None,
+        *,
+        expected_credentials: dict[str, Any] | None = None,
     ) -> Optional[TelephonyConfigurationModel]:
         async with self.async_session() as session:
-            row = await session.get(TelephonyConfigurationModel, config_id)
+            row = await session.get(
+                TelephonyConfigurationModel,
+                config_id,
+                with_for_update=expected_credentials is not None,
+            )
             if not row or row.organization_id != organization_id:
+                return None
+            if (
+                expected_credentials is not None
+                and row.credentials != expected_credentials
+            ):
                 return None
 
             if name is not None:

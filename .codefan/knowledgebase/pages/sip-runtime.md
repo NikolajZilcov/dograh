@@ -9,7 +9,8 @@ category: telephony
 Groundwork for direct SIP trunk calling without a PBX. It is off by default and
 **cannot reach a carrier**: signaling and media are restricted to `127.0.0.1`,
 and the packaged entry point starts with no routes. No telephony provider or
-workflow uses it yet. Building and packaging: [[sip-helper-build]].
+workflow uses it yet; [[didww-setup]] only prepares accounts and trunks.
+Building and packaging: [[sip-helper-build]].
 
 This is unrelated to the "Dograh Managed SIP" product documented in
 `docs/integrations/telephony/dograh-sip.mdx`, which uses Cloudonix. The helper

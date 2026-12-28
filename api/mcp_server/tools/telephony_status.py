@@ -169,6 +169,11 @@ async def _configuration_status(row: Any, numbers: list[Any]) -> dict:
         "inactive_reason": row.inactive_reason if row.inactive else None,
         "is_default": bool(row.is_default_outbound),
         "supports_outbound": supports_outbound,
+        **(
+            {"ready_for_inbound": checklist.ready_for_inbound}
+            if checklist and checklist.ready_for_inbound is not None
+            else {}
+        ),
         "ready_for_outbound": blocking_reason is None,
         "blocking_reason": blocking_reason,
         "setup_steps": [
@@ -201,6 +206,8 @@ async def _agent_status(
         for number in routed
         if number["active"]
         and configuration_by_id.get(number["configuration_id"], {}).get("active")
+        and configuration_by_id[number["configuration_id"]].get("ready_for_inbound")
+        is not False
     ]
     if reachable:
         receive_reason = None
@@ -213,6 +220,14 @@ async def _agent_status(
         receive_reason = (
             f"The number(s) routed to this agent are inactive: "
             f"{', '.join(number['number'] for number in routed)}."
+        )
+    elif any(
+        number["active"]
+        and configuration_by_id.get(number["configuration_id"], {}).get("active")
+        for number in routed
+    ):
+        receive_reason = (
+            "Inbound calling is not ready. Check the configuration’s setup steps."
         )
     else:
         receive_reason = (

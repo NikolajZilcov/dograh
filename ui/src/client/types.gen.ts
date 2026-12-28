@@ -2464,6 +2464,140 @@ export type DialConfigurationRequest = {
 };
 
 /**
+ * DidwwAction
+ */
+export type DidwwAction = {
+    /**
+     * Action
+     */
+    action: 'check' | 'inbound' | 'outbound' | 'preview' | 'confirm';
+    /**
+     * Number Id
+     */
+    number_id?: number | null;
+    /**
+     * Confirmation
+     */
+    confirmation?: string | null;
+};
+
+/**
+ * DidwwConfigurationRequest
+ */
+export type DidwwConfigurationRequest = {
+    /**
+     * Provider
+     */
+    provider: 'didww';
+    /**
+     * Api Key
+     */
+    api_key?: string | null;
+    /**
+     * Inbound User
+     */
+    inbound_user?: string | null;
+    /**
+     * Inbound Password
+     */
+    inbound_password?: string | null;
+    /**
+     * Outbound User
+     */
+    outbound_user?: string | null;
+    /**
+     * Outbound Password
+     */
+    outbound_password?: string | null;
+};
+
+/**
+ * DidwwPreview
+ */
+export type DidwwPreview = {
+    /**
+     * Address
+     */
+    address: string;
+    /**
+     * Workflow
+     */
+    workflow: number;
+    /**
+     * Previous
+     */
+    previous: string | null;
+    /**
+     * Target
+     */
+    target: string;
+    /**
+     * Ip
+     */
+    ip: string;
+    /**
+     * Confirmation
+     */
+    confirmation: string;
+};
+
+/**
+ * DidwwResult
+ */
+export type DidwwResult = {
+    status: DidwwStatus;
+    preview?: DidwwPreview | null;
+};
+
+/**
+ * DidwwStatus
+ */
+export type DidwwStatus = {
+    /**
+     * Has Key
+     */
+    has_key: boolean;
+    /**
+     * Access
+     */
+    access: {
+        [key: string]: boolean;
+    };
+    /**
+     * Receiver
+     */
+    receiver: string | null;
+    /**
+     * Source
+     */
+    source: string | null;
+    /**
+     * Routing Enabled
+     */
+    routing_enabled: boolean;
+    /**
+     * Inbound Id
+     */
+    inbound_id: string | null;
+    /**
+     * Outbound Id
+     */
+    outbound_id: string | null;
+    /**
+     * Outbound Credentials
+     */
+    outbound_credentials: boolean;
+    /**
+     * Outbound Did
+     */
+    outbound_did: string | null;
+    /**
+     * Verified Routes
+     */
+    verified_routes: Array<string>;
+};
+
+/**
  * DisplayOptions
  *
  * Conditional visibility rules.
@@ -5228,6 +5362,10 @@ export type ProviderSetupChecklist = {
      * Docs Url
      */
     docs_url?: string | null;
+    /**
+     * Ready For Inbound
+     */
+    ready_for_inbound?: boolean | null;
 };
 
 /**
@@ -6296,6 +6434,8 @@ export type TelephonyConfigurationCreateRequest = {
     } & CloudonixConfigurationRequest) | ({
         provider: 'dial';
     } & DialConfigurationRequest) | ({
+        provider: 'didww';
+    } & DidwwConfigurationRequest) | ({
         provider: 'exotel';
     } & ExotelConfigurationRequest) | ({
         provider: 'plivo';
@@ -6334,6 +6474,10 @@ export type TelephonyConfigurationDetail = {
      * Connectivity
      */
     connectivity?: 'api' | 'sip';
+    /**
+     * Setup Actions
+     */
+    setup_actions?: string | null;
     /**
      * Is Default Outbound
      */
@@ -6411,6 +6555,10 @@ export type TelephonyConfigurationListItem = {
      */
     connectivity?: 'api' | 'sip';
     /**
+     * Setup Actions
+     */
+    setup_actions?: string | null;
+    /**
      * Is Default Outbound
      */
     is_default_outbound: boolean;
@@ -6482,6 +6630,8 @@ export type TelephonyConfigurationUpdateRequest = {
     } & CloudonixConfigurationRequest) | ({
         provider: 'dial';
     } & DialConfigurationRequest) | ({
+        provider: 'didww';
+    } & DidwwConfigurationRequest) | ({
         provider: 'exotel';
     } & ExotelConfigurationRequest) | ({
         provider: 'plivo';
@@ -6512,6 +6662,10 @@ export type TelephonyProviderMetadata = {
      * Display Name
      */
     display_name: string;
+    /**
+     * Setup Actions
+     */
+    setup_actions?: string | null;
     /**
      * Connectivity
      */
@@ -9313,6 +9467,94 @@ export type DialEventsApiV1TelephonyDialEventsAccountIdPostResponses = {
      */
     200: unknown;
 };
+
+export type DidwwSetupStatusData = {
+    body?: never;
+    headers?: {
+        /**
+         * Authorization
+         */
+        authorization?: string | null;
+        /**
+         * X-Api-Key
+         */
+        'X-API-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Config Id
+         */
+        config_id: number;
+    };
+    query?: never;
+    url: '/api/v1/telephony/didww/{config_id}/setup';
+};
+
+export type DidwwSetupStatusErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DidwwSetupStatusError = DidwwSetupStatusErrors[keyof DidwwSetupStatusErrors];
+
+export type DidwwSetupStatusResponses = {
+    /**
+     * Successful Response
+     */
+    200: DidwwStatus;
+};
+
+export type DidwwSetupStatusResponse = DidwwSetupStatusResponses[keyof DidwwSetupStatusResponses];
+
+export type DidwwSetupActionData = {
+    body: DidwwAction;
+    headers?: {
+        /**
+         * Authorization
+         */
+        authorization?: string | null;
+        /**
+         * X-Api-Key
+         */
+        'X-API-Key'?: string | null;
+    };
+    path: {
+        /**
+         * Config Id
+         */
+        config_id: number;
+    };
+    query?: never;
+    url: '/api/v1/telephony/didww/{config_id}/setup';
+};
+
+export type DidwwSetupActionErrors = {
+    /**
+     * Not found
+     */
+    404: unknown;
+    /**
+     * Validation Error
+     */
+    422: HttpValidationError;
+};
+
+export type DidwwSetupActionError = DidwwSetupActionErrors[keyof DidwwSetupActionErrors];
+
+export type DidwwSetupActionResponses = {
+    /**
+     * Successful Response
+     */
+    200: DidwwResult;
+};
+
+export type DidwwSetupActionResponse = DidwwSetupActionResponses[keyof DidwwSetupActionResponses];
 
 export type HandleExotelStatusCallbackApiV1TelephonyExotelStatusCallbackWorkflowRunIdPostData = {
     body?: never;

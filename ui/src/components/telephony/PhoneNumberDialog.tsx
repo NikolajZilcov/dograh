@@ -38,6 +38,7 @@ interface PhoneNumberDialogProps {
   /** False for a provider that only receives calls: a number on it is never a
       caller ID, so the default-caller choice is not offered. */
   supportsOutbound?: boolean;
+  separateRouting?: boolean;
   /** Carrier paths on this configuration; empty for providers without trunks. */
   trunks?: TrunkResponse[];
   /** Preselected trunk when creating — set when the dialog is opened from a
@@ -75,6 +76,7 @@ export function PhoneNumberDialog({
   onOpenChange,
   configId,
   supportsOutbound = true,
+  separateRouting = false,
   trunks = [],
   defaultTrunkId = null,
   existing,
@@ -283,8 +285,9 @@ export function PhoneNumberDialog({
               </SelectContent>
             </Select>
             <p className="text-xs text-muted-foreground">
-              Used when per-number inbound routing is enabled. Today, inbound calls still
-              route by the workflow_id in the webhook URL.
+              {separateRouting
+                ? "Assigning an agent does not change the carrier route. Preview and confirm routing separately."
+                : "Used when per-number inbound routing is enabled. Today, inbound calls still route by the workflow_id in the webhook URL."}
             </p>
           </div>
 

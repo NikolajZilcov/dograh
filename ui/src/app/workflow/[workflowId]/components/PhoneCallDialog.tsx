@@ -21,6 +21,7 @@ import type {
     TelephonyConfigurationListItem,
 } from '@/client/types.gen';
 import { useModelSetup } from '@/components/onboarding/useModelSetup';
+import { isCallable, supportsOutbound } from '@/components/telephony/outbound';
 import { Button } from "@/components/ui/button";
 import {
     Dialog,
@@ -49,10 +50,6 @@ interface PhoneCallDialogProps {
     workflowId: number;
     user: { id: string; email?: string };
 }
-
-/** A configuration the backend will accept an outbound call on right now. */
-const isCallable = (config: TelephonyConfigurationListItem) =>
-    config.is_ready_for_outbound !== false && !config.inactive;
 
 /** "Twilio, Plivo and Telnyx" — names come from the registry, never hardcoded. */
 const joinNames = (names: string[]) => {
@@ -112,11 +109,7 @@ export const PhoneCallDialog = ({
             try {
                 const configResponse = await listTelephonyConfigurationsApiV1OrganizationsTelephonyConfigsGet({});
 
-                // A configuration that only receives calls has no place in a
-                // dialog that places one.
-                const configurations = (configResponse.data?.configurations ?? []).filter(
-                    (config) => config.supports_outbound !== false,
-                );
+                const configurations = (configResponse.data?.configurations ?? []).filter(supportsOutbound);
                 if (configResponse.error || configurations.length === 0) {
                     setNeedsConfiguration(true);
                     setTelephonyConfigs([]);
@@ -333,7 +326,7 @@ export const PhoneCallDialog = ({
             if (cancelled) return;
             setApiProviderNames(
                 (response.data?.providers ?? [])
-                    .filter((provider) => provider.connectivity !== "sip")
+                    .filter((provider) => provider.connectivity !== "sip" && supportsOutbound(provider))
                     .map((provider) => provider.display_name),
             );
         })();

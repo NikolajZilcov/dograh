@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   can: vi.fn(),
   config: vi.fn(),
   numbers: vi.fn(),
+  status: vi.fn(),
 }));
 
 vi.mock("next/navigation", () => ({
@@ -26,9 +27,29 @@ vi.mock("@/components/layout/PageShell", () => ({
 vi.mock("@/components/telephony/ConfigFormDialog", () => ({ ConfigFormDialog: () => null }));
 vi.mock("@/components/telephony/PhoneNumberDialog", () => ({ PhoneNumberDialog: () => null }));
 vi.mock("@/client/sdk.gen", () => ({
+  didwwSetupStatus: mocks.status,
   getTelephonyConfigurationByIdApiV1OrganizationsTelephonyConfigsConfigIdGet: mocks.config,
   listPhoneNumbersApiV1OrganizationsTelephonyConfigsConfigIdPhoneNumbersGet: mocks.numbers,
 }));
+
+it.each([false, true])("shows DIDWW setup instead of webhook instructions (manage=%s)", async (manage) => {
+  mocks.can.mockReturnValue(manage);
+  mocks.config.mockResolvedValue({ data: {
+    id: 70, name: "DIDWW account", provider: "didww", setup_actions: "didww",
+    updated_at: "2026-01-01T00:00:00Z", supports_phone_number_sync: true,
+  } });
+  mocks.numbers.mockResolvedValue({ data: { phone_numbers: [] } });
+  mocks.status.mockResolvedValue({ data: {
+    has_key: true, access: { dids: true }, verified_routes: [],
+  } });
+  render(<TelephonyConfigurationDetailPage />);
+  await screen.findByText(/API read access/);
+  expect(screen.queryByText("Inbound webhook URL")).toBeNull();
+  expect(screen.queryByText("Set as default")).toBeNull();
+  for (const name of ["Check access", "Refresh numbers", "Edit credentials"]) {
+    expect(Boolean(screen.queryByRole("button", { name }))).toBe(manage);
+  }
+});
 
 it.each([
   { manage: false, pending: false },

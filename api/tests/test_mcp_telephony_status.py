@@ -137,6 +137,22 @@ async def test_an_organisation_without_telephony_says_what_is_missing(world, as_
     }
 
 
+async def test_didww_assignment_is_not_live_calling(world, as_user):
+    as_user(world.user)
+    config = await world.configuration(world.org, "New", provider="didww")
+    config.credentials = {
+        "api_key": "private-key",
+        "didww_setup": {"inbound": {"password": "private-digest"}},
+    }
+    await world.number(
+        world.org, config, "+14155550100", inbound_workflow_id=world.inbound_agent.id
+    )
+    status = await get_telephony_status(workflow_id=world.inbound_agent.id)
+    assert not status["agent"]["can_receive_inbound"]
+    assert not status["configurations"][0]["ready_for_outbound"]
+    assert "private-" not in str(status)
+
+
 async def test_ready_configuration_routes_inbound_and_places_outbound(world, as_user):
     as_user(world.user)
     config = await world.configuration(world.org, "Main line", is_default_outbound=True)

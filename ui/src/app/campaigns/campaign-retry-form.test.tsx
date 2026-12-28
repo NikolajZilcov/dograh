@@ -75,6 +75,38 @@ beforeEach(() => {
 
 afterEach(() => vi.unstubAllGlobals());
 
+const didww = { id: 1, name: 'DIDWW', provider: 'didww', setup_actions: 'didww', is_ready_for_outbound: false };
+
+it('blocks campaign creation when only a setup-only configuration exists', async () => {
+    mocks.configList.mockResolvedValue({ data: { configurations: [didww] } });
+    render(<NewCampaignPage />);
+    await screen.findByText(/No configuration is ready for outbound calls/);
+    fireEvent.change(screen.getByLabelText('Campaign Name'), { target: { value: 'Call campaign' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Select test CSV' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Select test workflow' }));
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create Campaign' }).disabled).toBe(true);
+    expect(screen.queryByText(/DIDWW/)).toBeNull();
+});
+
+it('offers only callable campaign configurations and skips an unavailable default', async () => {
+    mocks.configList.mockResolvedValue({ data: { configurations: [
+        didww,
+        { id: 2, name: 'Unready', provider: 'test', is_default_outbound: true, is_ready_for_outbound: false },
+        { id: 3, name: 'Disabled', provider: 'test', inactive: true },
+        { id: 4, name: 'Inbound only', provider: 'test', supports_outbound: false },
+        { id: 5, name: 'Available', provider: 'test', is_ready_for_outbound: true },
+    ] } });
+    render(<NewCampaignPage />);
+    await screen.findByText('Available (test)');
+    expect(screen.queryByText(/DIDWW|Unready|Disabled|Inbound only/)).toBeNull();
+    fireEvent.change(screen.getByLabelText('Campaign Name'), { target: { value: 'Call campaign' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Select test CSV' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Select test workflow' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Campaign' }));
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledOnce());
+    expect(mocks.create.mock.calls[0][0].body.telephony_configuration_id).toBe(5);
+});
+
 it('keeps the organization zero-retry default when creating a campaign', async () => {
     render(<NewCampaignPage />);
     fireEvent.change(screen.getByLabelText('Campaign Name'), { target: { value: 'Call campaign' } });

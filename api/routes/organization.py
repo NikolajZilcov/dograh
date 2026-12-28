@@ -22,6 +22,7 @@ from api.db.telephony_phone_number_client import (
 from api.db.telephony_trunk_client import TelephonyTrunkConflictError
 from api.enums import OrganizationConfigurationKey, PostHogEvent
 from api.errors.failure import ErrorSource, classify_exception, log_failure
+from api.routes.secret_safe import SecretSafeRoute
 from api.schemas.call_events import CallEventsConnectionResult, CallEventsSettings
 from api.schemas.organization_preferences import (
     OrganizationPreferences,
@@ -117,6 +118,7 @@ from api.utils.url_security import (
 )
 
 router = APIRouter(prefix="/organizations", tags=["organizations"])
+_credential_routes = APIRouter(route_class=SecretSafeRoute)
 
 
 def _sensitive_fields(provider_name: str) -> List[str]:
@@ -182,6 +184,7 @@ class TelephonyProviderMetadata(BaseModel):
 
     provider: str
     display_name: str
+    setup_actions: str | None = None
     # "api" (buy service from this provider) vs "sip" (bring your own carrier).
     # Lets the UI present the two ways to get calls flowing without naming any
     # provider itself.
@@ -252,6 +255,7 @@ async def get_telephony_providers_metadata(user: UserModel = Depends(require()))
                 provider=spec.name,
                 display_name=spec.ui_metadata.display_name,
                 connectivity=spec.connectivity,
+                setup_actions=spec.setup_actions,
                 supports_outbound=spec.supports_outbound,
                 fields=[
                     TelephonyProviderUIField(
@@ -681,6 +685,7 @@ async def list_telephony_configurations(
                 name=row.name,
                 provider=row.provider,
                 connectivity=get_provider_connectivity(row.provider),
+                setup_actions=_setup_actions(row.provider),
                 is_default_outbound=row.is_default_outbound,
                 inactive=row.inactive,
                 inactive_since=row.inactive_since,
@@ -700,7 +705,9 @@ async def list_telephony_configurations(
     return TelephonyConfigurationListResponse(configurations=items)
 
 
-@router.post("/telephony-configs", response_model=TelephonyConfigurationDetail)
+@_credential_routes.post(
+    "/telephony-configs", response_model=TelephonyConfigurationDetail
+)
 async def create_telephony_configuration(
     request: TelephonyConfigurationCreateRequest,
     user: UserModel = Depends(require(Perm.TELEPHONY_MANAGE)),
@@ -771,7 +778,7 @@ async def get_telephony_configuration_by_id(
     return await _detail_response(row)
 
 
-@router.put(
+@_credential_routes.put(
     "/telephony-configs/{config_id}", response_model=TelephonyConfigurationDetail
 )
 async def update_telephony_configuration(
@@ -830,14 +837,27 @@ async def update_telephony_configuration(
         except InboundRoutingConflictError as e:
             raise HTTPException(status_code=409, detail=str(e))
 
-    row = await db_client.update_telephony_configuration(
-        config_id=config_id,
-        organization_id=user.selected_organization_id,
-        name=request.name,
-        credentials=credentials,
-    )
+    try:
+        row = await db_client.update_telephony_configuration(
+            config_id=config_id,
+            organization_id=user.selected_organization_id,
+            name=request.name,
+            credentials=credentials,
+            expected_credentials=existing.credentials
+            if credentials is not None and _setup_actions(existing.provider)
+            else None,
+        )
+    except TelephonyConfigurationConflictError:
+        raise HTTPException(
+            409, "Telephony configuration conflicts with an existing configuration."
+        ) from None
+    if row is None:
+        raise HTTPException(409, "Configuration changed. Refresh and retry.")
 
     return await _detail_response(row)
+
+
+router.include_router(_credential_routes)
 
 
 @router.post(
@@ -949,6 +969,7 @@ async def _detail_response(row) -> TelephonyConfigurationDetail:
         inactive_since=row.inactive_since,
         inactive_reason=row.inactive_reason,
         credentials=masked,
+        setup_actions=_setup_actions(row.provider),
         sip_connectivity=get_sip_connectivity_details(
             row.provider, row.credentials or {}
         ),
@@ -982,6 +1003,11 @@ async def _detail_response(row) -> TelephonyConfigurationDetail:
 # ---------------------------------------------------------------------------
 # Trunks (nested under a config)
 # ---------------------------------------------------------------------------
+
+
+def _setup_actions(provider: str) -> str | None:
+    spec = telephony_registry.get_optional(provider)
+    return spec.setup_actions if spec else None
 
 
 def _provider_supports_trunks(provider: str) -> bool:

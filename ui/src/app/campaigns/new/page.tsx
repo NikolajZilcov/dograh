@@ -14,6 +14,7 @@ import {
 } from '@/client/sdk.gen';
 import type { TelephonyConfigurationListItem, TrafficVariantRequest } from '@/client/types.gen';
 import { PageShell } from '@/components/layout/PageShell';
+import { isCallable } from '@/components/telephony/outbound';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -101,12 +102,10 @@ export default function NewCampaignPage() {
             });
 
             if (response.data) {
-                const configs = response.data.configurations ?? [];
+                const configs = (response.data.configurations ?? []).filter(isCallable);
                 setTelephonyConfigs(configs);
                 const defaultConfig = configs.find((c) => c.is_default_outbound) ?? configs[0];
-                if (defaultConfig) {
-                    setSelectedTelephonyConfigId(String(defaultConfig.id));
-                }
+                setSelectedTelephonyConfigId(defaultConfig ? String(defaultConfig.id) : '');
             }
         } catch (error) {
             console.error('Failed to fetch telephony configurations:', error);
@@ -211,7 +210,7 @@ export default function NewCampaignPage() {
         e.preventDefault();
         setCreateError(null);
 
-        if (!campaignName || !!trafficSplitError(variants) || !sourceId || !selectedTelephonyConfigId) {
+        if (!campaignName || !!trafficSplitError(variants) || !sourceId || !selectedTelephonyConfig) {
             toast.error('Please fill in all fields');
             return;
         }
@@ -269,7 +268,7 @@ export default function NewCampaignPage() {
                     traffic_split: { variants },
                     source_type: sourceType,
                     source_id: sourceId,
-                    telephony_configuration_id: parseInt(selectedTelephonyConfigId),
+                    telephony_configuration_id: selectedTelephonyConfig.id,
                     retry_config: retryConfig,
                     max_concurrency: maxConcurrencyValue,
                     rate_limit_per_second: dialRate,
@@ -360,12 +359,12 @@ export default function NewCampaignPage() {
                                 <Label htmlFor="telephony-config">Telephony Configuration</Label>
                                 {!isLoadingTelephonyConfigs && telephonyConfigs.length === 0 ? (
                                     <div className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
-                                        No telephony configurations yet.{' '}
+                                        No configuration is ready for outbound calls.{' '}
                                         <Link
                                             href="/telephony-configurations"
                                             className="underline text-foreground"
                                         >
-                                            Add one
+                                            Set up telephony
                                         </Link>{' '}
                                         to create a campaign.
                                     </div>
@@ -493,7 +492,7 @@ export default function NewCampaignPage() {
                             <div className="flex gap-4 pt-4">
                                 <Button
                                     type="submit"
-                                    disabled={isSubmitting || !campaignName || !!trafficSplitError(variants) || !sourceId || !selectedTelephonyConfigId}
+                                    disabled={isSubmitting || !campaignName || !!trafficSplitError(variants) || !sourceId || !selectedTelephonyConfig}
                                 >
                                     {isSubmitting ? 'Creating...' : 'Create Campaign'}
                                 </Button>

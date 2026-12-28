@@ -126,13 +126,19 @@ class ProviderSetupChecklist:
     outbound_blocked_reason: Optional[str]
     steps: List[SetupStep]
     docs_url: Optional[str] = None
+    ready_for_inbound: bool | None = None
 
     @classmethod
     def from_steps(
-        cls, steps: List[SetupStep], *, docs_url: Optional[str] = None
+        cls,
+        steps: List[SetupStep],
+        *,
+        docs_url: Optional[str] = None,
+        ready_for_inbound: bool | None = None,
     ) -> "ProviderSetupChecklist":
         blocking = [s for s in steps if s.blocks_outbound and not s.complete]
         return cls(
+            ready_for_inbound=ready_for_inbound,
             ready_for_outbound=not blocking,
             outbound_blocked_reason=blocking[0].description if blocking else None,
             steps=steps,
@@ -424,6 +430,8 @@ class ProviderSpec:
     # and the UI can offer the button. Off by default: a provider with no
     # listing must say so rather than report an empty account.
     supports_phone_number_sync: bool = False
+    # Provider-owned setup actions in place of shared webhook instructions.
+    setup_actions: str | None = None
     # Schema for a trunk's provider-specific settings. Setting it is what
     # declares that this provider has trunks at all: the trunk endpoints,
     # the checklist's trunk step and the number-to-trunk picker all key off it.

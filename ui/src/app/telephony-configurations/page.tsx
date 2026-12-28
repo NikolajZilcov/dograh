@@ -42,7 +42,9 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useAccess } from "@/context/AccessContext";
 import { useTelephonyConfigWarnings } from "@/context/TelephonyConfigWarningsContext";
+import { Perm } from "@/lib/access/permissions";
 import { detailFromError } from "@/lib/apiError";
 import { useAuth } from "@/lib/auth";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -50,6 +52,8 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 export default function TelephonyConfigurationsPage() {
   const { user, getAccessToken, loading: authLoading } = useAuth();
   const searchParams = useSearchParams();
+  const { can } = useAccess();
+  const canManage = can(Perm.TELEPHONY_MANAGE);
   const {
     telnyxMissingWebhookPublicKeyCount,
     vonageMissingSignatureSecretCount,
@@ -175,7 +179,7 @@ export default function TelephonyConfigurationsPage() {
   return (
     <>
       <PageLayout title="Telephony configurations" description={<>Connect one or more telephony provider accounts. Each campaign uses one
-        configuration; inbound calls are routed to the right one by account ID.{" "}
+        configuration. Assign an agent to each inbound number.{" "}
         <a
           href="https://docs.dograh.com/integrations/telephony/overview"
           target="_blank"
@@ -229,7 +233,7 @@ export default function TelephonyConfigurationsPage() {
 
         <PageSection title="Your Configurations"
           description="Manage telephony provider accounts and their phone numbers."
-          actions={<Button onClick={() => setCreateOpen(true)}><Plus className="h-4 w-4" />Add configuration</Button>}>
+          actions={canManage && <Button onClick={() => setCreateOpen(true)}><Plus className="h-4 w-4" />Add configuration</Button>}>
           {loading ? (
             <div className="space-y-4">
               <Skeleton className="h-24 w-full" />
@@ -238,8 +242,9 @@ export default function TelephonyConfigurationsPage() {
           ) : items.length === 0 ? (
             <div className="py-12 text-center">
               <p className="mb-2 font-medium">No telephony configurations yet</p>
-              <p className="mb-4 text-sm text-muted-foreground">Add one to enable outbound calls and receive inbound calls.</p>
-              <Button onClick={() => setCreateOpen(true)}><Plus className="h-4 w-4" />Add configuration</Button>
+              {canManage ? (
+                <Button onClick={() => setCreateOpen(true)}><Plus className="h-4 w-4" />Add configuration</Button>
+              ) : <p>Ask a workspace admin to add a configuration.</p>}
             </div>
           ) : (
             <div className="space-y-4">
@@ -307,7 +312,7 @@ export default function TelephonyConfigurationsPage() {
                     </div>
                   </Link>
                   <div className="flex w-full flex-wrap items-center justify-end gap-1 sm:w-auto sm:flex-nowrap">
-                    {item.inactive && (
+                    {canManage && item.inactive && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -318,7 +323,7 @@ export default function TelephonyConfigurationsPage() {
                         Reactivate
                       </Button>
                     )}
-                    {!item.is_default_outbound && item.supports_outbound !== false && (
+                    {canManage && !item.setup_actions && !item.is_default_outbound && item.supports_outbound !== false && (
                       <Button
                         variant="ghost"
                         size="sm"
@@ -328,22 +333,22 @@ export default function TelephonyConfigurationsPage() {
                         <Star className="h-4 w-4" />
                       </Button>
                     )}
-                    <Button
+                    {canManage && <Button
                       variant="ghost"
                       size="sm"
                       onClick={() => onEdit(item)}
                       title="Edit"
                     >
                       <Pencil className="h-4 w-4" />
-                    </Button>
-                    <Button
+                    </Button>}
+                    {canManage && <Button
                       variant="ghost"
                       size="sm"
                       onClick={() => setDeleteTarget(item)}
                       title="Delete"
                     >
                       <Trash2 className="h-4 w-4 text-destructive" />
-                    </Button>
+                    </Button>}
                     <Button variant="outline" size="sm" asChild>
                       <Link
                         href={`/telephony-configurations/${item.id}`}
@@ -362,21 +367,21 @@ export default function TelephonyConfigurationsPage() {
       </PageLayout>
 
       <ConfigFormDialog
-        open={createOpen}
+        open={canManage && createOpen}
         onOpenChange={setCreateOpen}
         existing={null}
         suggestDefaultOutbound={!items.some((item) => item.is_default_outbound)}
         onSaved={onSaved}
       />
       <ConfigFormDialog
-        open={editOpen}
+        open={canManage && editOpen}
         onOpenChange={setEditOpen}
         existing={editTarget}
         onSaved={onSaved}
       />
 
       <AlertDialog
-        open={!!deleteTarget}
+        open={canManage && !!deleteTarget}
         onOpenChange={(o) => !o && setDeleteTarget(null)}
       >
         <AlertDialogContent>
@@ -386,6 +391,7 @@ export default function TelephonyConfigurationsPage() {
               {deleteTarget?.name} and all of its phone numbers will be removed. Any
               campaigns that reference this configuration will block the deletion until
               they are reassigned.
+              {deleteTarget?.setup_actions && " Carrier trunks and routes will remain in place. Update them before deleting."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

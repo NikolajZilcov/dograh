@@ -34,6 +34,7 @@ import type {
 import { PageShell } from "@/components/layout/PageShell";
 import { BuyPhoneNumberDialog, reconcilePendingPurchase } from "@/components/telephony/BuyPhoneNumberDialog";
 import { ConfigFormDialog } from "@/components/telephony/ConfigFormDialog";
+import { DidwwSetupCard } from "@/components/telephony/DidwwSetupCard";
 import { PhoneNumberDialog } from "@/components/telephony/PhoneNumberDialog";
 import { rentalLabel, rentalOf } from "@/components/telephony/rentedPhoneNumber";
 import { SetupChecklistCard } from "@/components/telephony/SetupChecklistCard";
@@ -365,7 +366,7 @@ export default function TelephonyConfigurationDetailPage() {
                   <RotateCcw className="h-4 w-4 mr-2" /> Reactivate
                 </Button>
               )}
-              {!config.is_default_outbound && config.supports_outbound !== false && (
+              {!config.setup_actions && !config.is_default_outbound && config.supports_outbound !== false && (
                 <Button variant="outline" size="sm" onClick={onSetDefaultOutbound}>
                   <Star className="h-4 w-4 mr-2" /> Set as default
                 </Button>
@@ -494,7 +495,7 @@ export default function TelephonyConfigurationDetailPage() {
                 </div>
               ))}
             </div>
-          ) : (
+          ) : config.setup_actions ? null : (
             <div className="space-y-1">
               <p className="text-xs text-muted-foreground">Inbound webhook URL</p>
               <button
@@ -516,6 +517,16 @@ export default function TelephonyConfigurationDetailPage() {
           )}
         </CardContent>
       </Card>
+
+      {config.setup_actions === "didww" && !config.inactive && (
+        <DidwwSetupCard
+          key={config.id}
+          configId={config.id}
+          numbers={phoneNumbers}
+          canManage={canManage}
+          onChanged={fetchAll}
+        />
+      )}
 
       {config.setup_checklist ? (
         <SetupChecklistCard
@@ -549,17 +560,17 @@ export default function TelephonyConfigurationDetailPage() {
           <div className="space-y-1">
             <CardTitle>Phone numbers</CardTitle>
             <CardDescription>
-              {config.supports_outbound === false
+              {config.setup_actions ? "Assignment is local. Manual numbers remain unverified until refreshed." : config.supports_outbound === false
                 ? "Numbers this configuration answers calls on."
                 : "Numbers used as caller ID for outbound and accepted for inbound matching."}{" "}
-              <a
+              {!config.setup_actions && <a
                 href="https://docs.dograh.com/integrations/telephony/inbound"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-0.5 underline"
               >
                 Inbound docs <ExternalLink className="h-3 w-3" />
-              </a>
+              </a>}
             </CardDescription>
           </div>
           {canManage && (
@@ -765,6 +776,7 @@ export default function TelephonyConfigurationDetailPage() {
         onOpenChange={setPhoneDialogOpen}
         configId={configId}
         supportsOutbound={config?.supports_outbound !== false}
+        separateRouting={Boolean(config.setup_actions)}
         trunks={config?.trunks}
         defaultTrunkId={phoneDefaultTrunkId}
         existing={phoneEditTarget}
@@ -811,6 +823,7 @@ export default function TelephonyConfigurationDetailPage() {
               {phoneDeleteTarget && rentalOf(phoneDeleteTarget)
                 ? `${phoneDeleteTarget.address} goes back to the carrier and can't be recovered. You stop paying for it, but this month isn't refunded.`
                 : `${phoneDeleteTarget?.address} will no longer accept inbound calls or be available as a caller ID for this configuration.`}
+              {config.setup_actions && " Carrier routes are not removed. Update them separately before deleting."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
