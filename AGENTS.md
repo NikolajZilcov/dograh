@@ -8,6 +8,7 @@ Dograh is a voice AI platform for building and deploying conversational AI agent
 dograh/
 ├── api/              # Backend - FastAPI application
 ├── ui/               # Frontend - Next.js application
+├── sipworker/        # Optional Go SIP helper (loopback only, off by default)
 ├── scripts/          # Helper scripts for local development
 ├── docs/             # Mintlify documentation
 ├── pipecat/          # Pipecat framework (git submodule)

@@ -1398,6 +1398,9 @@ def _setup(args) -> dict:
     adopt = getattr(args, "adopt", False)
     ident = sync_env(infra, keep_ports=bool(running), adopt=adopt)
     env = load_api_env()
+    if env.get("DOGRAH_SIP_ENABLED") == "1":
+        step("Building the optional SIP helper")
+        run([str(VENV_PY), "scripts/build_sip.py"])
     if ident["db_local"] or adopt:
         migrate(env)
         seed_login(env)
@@ -1735,6 +1738,10 @@ def build_procs(ident: dict, env: dict, ui_env_over: dict) -> list[Proc]:
             COLORS[4],
         ),
     ]
+    if env.get("DOGRAH_SIP_ENABLED") == "1":
+        procs.append(
+            Proc("sip", [py, "-m", "api.services.sip_runtime"], ROOT, env, COLORS[3])
+        )
     return procs
 
 

@@ -8,6 +8,7 @@ on:
       - "pipecat" # Gitlink-only upgrades must run the worker contract checks.
       - "pipecat/**"
       - "scripts/**"
+      - "sipworker/**"
       - ".github/workflows/api-tests.yml"
 
 concurrency:
@@ -84,13 +85,25 @@ jobs:
           echo "${{ github.workspace }}/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Install api and pipecat dependencies
+        env:
+          DOGRAH_SIP_ENABLED: "1"
         run: ./scripts/setup_requirements.sh --dev
 
       - name: Install ts_validator npm deps
         working-directory: api/mcp_server/ts_validator
         run: npm install
 
+      - name: Verify the SIP helper
+        working-directory: sipworker
+        run: |
+          export PATH="$GITHUB_WORKSPACE/run/go1.26.12.linux-amd64/bin:$PATH"
+          test -z "$(gofmt -l *.go)"
+          go vet .
+          go test -race ./...
+
       - name: Run pytest
+        env:
+          DOGRAH_SIP_ENABLED: "1"
         working-directory: api
         run: pytest tests/ -xvs
 

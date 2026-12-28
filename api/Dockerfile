@@ -107,6 +107,16 @@ RUN set -eu ; \
     chmod +x /usr/local/bin/ffmpeg /usr/local/bin/ffprobe ; \
     rm -rf /tmp/ffmpeg
 
+# Ship only the binary and dependency sources, not the Go toolchain.
+FROM python:3.13-slim AS sip-builder
+WORKDIR /build
+COPY scripts/build_sip.py scripts/
+COPY sipworker/ sipworker/
+RUN --mount=type=cache,id=dograh-sip-sdk,target=/build/run,sharing=locked \
+    --mount=type=cache,id=dograh-sip-mod,target=/root/go/pkg/mod \
+    --mount=type=cache,id=dograh-sip-build,target=/root/.cache/go-build \
+    python scripts/build_sip.py /bundle
+
 # Stage 4: Runtime - Minimal image with only runtime dependencies
 FROM python:3.13-slim AS runner
 
@@ -127,6 +137,7 @@ COPY --from=node:22-slim /usr/local/bin/node /usr/local/bin/node
 
 # Copy the populated venv from the builder stage.
 COPY --from=builder /opt/venv /opt/venv
+COPY --from=sip-builder /bundle/ /opt/venv/bin/
 
 # Activate the venv for subsequent RUN/CMD layers.
 ENV VIRTUAL_ENV=/opt/venv \

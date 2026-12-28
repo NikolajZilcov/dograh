@@ -89,4 +89,8 @@ if [ "$DEV_MODE" -eq 1 ]; then
 fi
 uv pip install "${pipecat_install_args[@]}"
 
+if [[ "${DOGRAH_SIP_ENABLED:-0}" == "1" ]]; then
+    "$PYTHON_BIN" scripts/build_sip.py
+fi
+
 echo "Setup complete! Requirements are installed."

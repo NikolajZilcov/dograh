@@ -69,4 +69,9 @@ if ($Dev) {
 }
 uv pip install @PipecatInstallArgs
 
+if ($env:DOGRAH_SIP_ENABLED -eq '1') {
+    & $PythonBin scripts/build_sip.py
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
 Write-Host "Setup complete! Requirements are installed."

@@ -53,6 +53,14 @@ RUN --mount=type=bind,source=pipecat,target=/tmp/pipecat,rw \
 
 
 # =============================================================================
+# Use the same build and executable lookup as the production API.
+COPY scripts/build_sip.py /tmp/scripts/
+COPY sipworker/ /tmp/sipworker/
+RUN --mount=type=cache,id=dograh-sip-sdk,target=/tmp/run,sharing=locked \
+    --mount=type=cache,id=dograh-sip-mod,target=/root/go/pkg/mod \
+    --mount=type=cache,id=dograh-sip-build,target=/root/.cache/go-build \
+    "$VIRTUAL_ENV/bin/python" /tmp/scripts/build_sip.py
+
 # Stage 2: runtime devcontainer image
 # Inherits the devcontainer base (vscode user, sudo, etc.) and brings only the
 # populated venv across from the builder stage.

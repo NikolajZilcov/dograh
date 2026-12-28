@@ -1,0 +1,125 @@
+package main
+
+import (
+	"context"
+	"time"
+
+	"github.com/emiago/diago"
+	"github.com/emiago/diago/audio"
+	"github.com/emiago/diago/media"
+)
+
+type dialog interface {
+	Context() context.Context
+	Hangup(context.Context) error
+}
+
+func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (reason string) {
+	defer func() {
+		if d.Context().Err() != nil {
+			reason = "remote"
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			d.Hangup(ctx)
+		}
+	}()
+	ms := m.MediaSession()
+	codec, ok := media.CodecAudioFromList(ms.CommonCodecs())
+	if !ok || ms.Laddr.IP.String() != host || ms.Raddr.IP.String() != host || ms.Raddr.Port < 1 || ms.Raddr.Port >= 65535 {
+		return "invalid-media"
+	}
+	reader, err := m.AudioReaderDTMF()
+	if err != nil {
+		return "no-dtmf"
+	}
+	writer, err := m.AudioWriterDTMF()
+	if err != nil {
+		return "no-dtmf"
+	}
+	decoder, err := audio.NewPCMDecoder(codec.PayloadType)
+	if err != nil {
+		return "codec"
+	}
+	encoder, err := audio.NewPCMEncoder(codec.PayloadType)
+	if err != nil {
+		return "codec"
+	}
+	w.mu.Lock()
+	c.connected = true
+	w.mu.Unlock()
+	w.emit(event{Op: "connected", ID: c.id, CallID: id, Port: ms.Laddr.Port})
+
+	activity := make(chan struct{}, 1)
+	done := make(chan struct{})
+	reader.OnDTMF(func(key rune) error {
+		w.emit(event{Op: "digit", ID: c.id, Digit: string(key)})
+		return nil
+	})
+	go func() {
+		defer close(done)
+		packet := make([]byte, 2048)
+		for c.ctx.Err() == nil {
+			n, err := reader.Read(packet)
+			if err != nil {
+				return
+			}
+			if m.RTPPacketReader.PacketHeader.PayloadType != codec.PayloadType {
+				continue
+			}
+			if n != 160 {
+				return
+			}
+			pcm := make([]byte, 320)
+			size, err := decoder.DecoderTo(pcm, packet[:n])
+			if err != nil || size != len(pcm) {
+				return
+			}
+			w.emitAudio(c, pcm)
+			select {
+			case activity <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	defer func() {
+		c.stop()
+		m.Close()
+		<-done
+	}()
+	idle := time.NewTimer(w.timeout)
+	defer idle.Stop()
+	encoded := make([]byte, 160)
+	for {
+		select {
+		case <-c.ctx.Done():
+			return "hangup"
+		case <-d.Context().Done():
+			return "remote"
+		case <-done:
+			if c.ctx.Err() != nil {
+				return "hangup"
+			}
+			return "closed"
+		case <-idle.C:
+			return "missing-rtp"
+		case <-activity:
+			idle.Reset(w.timeout)
+		case msg := <-c.send:
+			if msg.Op == "digit" {
+				if writer.WriteDTMF(rune(msg.Digit[0])) != nil {
+					return "write"
+				}
+				w.emit(event{Op: "digit-sent", ID: c.id})
+				continue
+			}
+			n, err := encoder.EncoderTo(encoded, msg.PCM)
+			if err != nil || n != len(encoded) {
+				return "codec"
+			}
+			if _, err = writer.Write(encoded); err != nil {
+				return "write"
+			}
+		}
+	}
+}

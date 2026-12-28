@@ -57,6 +57,7 @@ Set these in the environment. `DOGRAH_INFRA_PROJECT` is also remembered in `api/
 | `DOGRAH_CONTAINER_CLI` | `docker` or `podman` (default: whichever works, Docker first) |
 | `DOGRAH_COMPOSE` | Compose command, for example `podman-compose` |
 | `CONDUCTOR_PORT` | Use this port for the API and the next one for the UI |
+| `DOGRAH_SIP_ENABLED` | Set to `1`, here or in `api/.env`, to build and run the experimental SIP helper. It only works on the local machine and cannot place or receive carrier calls |
 
 ### Public URLs
 
@@ -138,11 +139,12 @@ The workspace bind mount and the `venv` / `node_modules` named volumes persist a
 - `.devcontainer/Dockerfile` or `.devcontainer/devcontainer.json`
 - `api/requirements.txt` or `api/requirements.dev.txt`
 - The `pipecat/` submodule
+- `sipworker/` or `scripts/build_sip.py`, if you use the experimental SIP helper
 
-Plain source edits, `ui/package.json`, and the `.env.example` templates do **not** require a rebuild. After a `git pull`, a quick check:
+Other source edits, `ui/package.json`, and the `.env.example` templates do **not** require a rebuild. After a `git pull`, a quick check:
 
 ```bash
-git diff HEAD@{1} HEAD -- .devcontainer api/requirements.txt api/requirements.dev.txt pipecat
+git diff HEAD@{1} HEAD -- .devcontainer api/requirements.txt api/requirements.dev.txt pipecat sipworker scripts/build_sip.py
 ```
 
 If the diff is empty, you can keep your current container.

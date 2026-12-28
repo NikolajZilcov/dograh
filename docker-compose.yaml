@@ -145,6 +145,15 @@ services:
     networks:
       - app-network
 
+  sip-worker:
+    profiles: ["sip"]
+    image: ${REGISTRY:-dograhai}/dograh-api:latest
+    command: ["python", "-m", "api.services.sip_runtime"]
+    environment:
+      DOGRAH_SIP_ENABLED: "1"
+    network_mode: none
+    stop_grace_period: 6s
+
   api:
     image: ${REGISTRY:-dograhai}/dograh-api:latest
     environment:
