@@ -31,7 +31,8 @@ func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (rea
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if err := d.Hangup(ctx); err != nil && reason == "hangup" {
+			// A transfer's reservation can only be released on confirmed teardown.
+			if err := d.Hangup(ctx); err != nil && (c.parent != "" || reason == "hangup") {
 				reason = "cleanup-failed"
 			}
 		}
@@ -122,6 +123,12 @@ func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (rea
 		case <-activity:
 			idle.Reset(w.idle)
 		case msg := <-c.send:
+			if c.detached.Load() && !msg.Bridged {
+				if msg.Op == "digit" {
+					w.emit(event{Op: "digit-sent", ID: c.id})
+				}
+				continue
+			}
 			if msg.Op == "digit" {
 				if writeDigit(writer, m.RTPPacketWriter, rune(msg.Digit[0])) != nil {
 					return "write"

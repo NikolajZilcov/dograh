@@ -121,7 +121,7 @@ sweep can then recover a lost webhook job without billing the call.
 - After a 2xx with unusable SDP, Diago may already have sent ACK and BYE.
   Repeating cleanup can change `failed` to `cleanup-failed`; neither triggers a retry.
 - Capacity counts attempts across the whole installation, not per worker.
-- Transfers are not supported.
+- Transfers are off by default and have their own gaps; see [[didww-transfers]].
 
 ## Tests
 

@@ -436,7 +436,7 @@ async def resolve_transfer_config(
             f"rule_index={resolved.metadata.get('rule_index')} "
             f"fallback={bool(resolved.metadata.get('fallback'))} "
             f"source={resolved.source} "
-            f"destination={resolved.destination}"
+            f"destination=***"
         )
         return resolved
 
@@ -449,7 +449,7 @@ async def resolve_transfer_config(
         )
         logger.info(
             "Transfer destination resolved "
-            f"source={resolved.source} destination={resolved.destination} "
+            f"source={resolved.source} destination=*** "
             f"timeout={resolved.timeout_seconds}"
         )
         return resolved
@@ -484,7 +484,7 @@ async def resolve_transfer_config(
     logger.info(
         "Transfer destination resolved "
         f"resolution_id={resolution_id} source={resolved.source} "
-        f"destination={resolved.destination} "
+        f"destination=*** "
         f"timeout={resolved.timeout_seconds} "
         f"custom_message_present={bool(resolved.message)}"
     )

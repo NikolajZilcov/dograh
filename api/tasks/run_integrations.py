@@ -30,6 +30,7 @@ from api.services.pipecat.tracing_config import (
     get_org_trace_prefix,
     refresh_org_langfuse_credentials,
 )
+from api.services.pipecat.usage_metrics import merge_llm_usage
 from api.services.workflow.dto import (
     QANodeData,
     QARFNode,
@@ -137,41 +138,20 @@ async def _run_qa_nodes(
 
 async def _update_usage_info_with_qa_tokens(
     workflow_run_id: int,
-    workflow_run: WorkflowRunModel,
+    organization_id: int,
     qa_results: Dict[str, Any],
 ) -> None:
     """Add QA analysis LLM token usage to the workflow run's usage_info."""
     try:
-        usage_info = dict(workflow_run.usage_info or {})
-        llm_usage = dict(usage_info.get("llm", {}))
-
-        for _node_key, result in qa_results.items():
+        delta = {}
+        for result in qa_results.values():
             token_usage = result.get("token_usage")
             model = result.get("model")
-            if not token_usage or not model:
-                continue
+            if token_usage and model:
+                delta = merge_llm_usage(delta, {f"QAAnalysis|||{model}": token_usage})
 
-            key = f"QAAnalysis|||{model}"
-            if key in llm_usage:
-                # Aggregate if multiple QA nodes use the same model
-                existing = llm_usage[key]
-                for field in (
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "total_tokens",
-                    "cache_read_input_tokens",
-                ):
-                    existing[field] = (existing.get(field) or 0) + (
-                        token_usage.get(field) or 0
-                    )
-            else:
-                llm_usage[key] = token_usage
-
-        usage_info["llm"] = llm_usage
-        await db_client.update_workflow_run(
-            run_id=workflow_run_id, usage_info=usage_info
-        )
-        logger.info(f"Updated usage_info with QA token usage for run {workflow_run_id}")
+        if delta:
+            await db_client.add_qa_usage(workflow_run_id, organization_id, delta)
     except Exception as e:
         logger.error(f"Failed to update usage_info with QA tokens: {e}")
 
@@ -248,7 +228,7 @@ async def run_integrations_post_workflow_run(_ctx, workflow_run_id: int):
             if qa_results:
                 # Add QA token usage to workflow run's usage_info
                 await _update_usage_info_with_qa_tokens(
-                    workflow_run_id, workflow_run, qa_results
+                    workflow_run_id, organization_id, qa_results
                 )
 
                 # Collect unique tags across all QA node results for top-level filtering

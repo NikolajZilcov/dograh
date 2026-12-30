@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/diago"
@@ -36,6 +37,7 @@ type call struct {
 	decision          chan bool
 	send              chan message
 	audioSlots        chan struct{}
+	detached          atomic.Bool
 	connected         bool // protected by worker.mu
 }
 
@@ -64,15 +66,16 @@ func (w *worker) emitAudio(c *call, pcm []byte) {
 }
 
 // Ordinary calls cannot consume the extra slot. Only an established owner
-// on the same configuration may open a transfer leg.
+// may open a transfer leg. An explicit outbound identity can differ from
+// the inbound route; static routes must still match.
 func (w *worker) reserve(id, route, parent string) *call {
 	if w.routes[route].ID == "" {
 		return nil
 	}
-	return w.reserveVerified(id, route, parent)
+	return w.reserveVerified(id, route, parent, false)
 }
 
-func (w *worker) reserveVerified(id, route, parent string) *call {
+func (w *worker) reserveVerified(id, route, parent string, explicit bool) *call {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.stopping || w.ctx.Err() != nil || w.calls[id] != nil {
@@ -88,7 +91,7 @@ func (w *worker) reserveVerified(id, route, parent string) *call {
 	}
 	if parent != "" {
 		p := w.calls[parent]
-		if p == nil || p.route != route || p.parent != "" || !p.connected || p.ctx.Err() != nil {
+		if p == nil || (!explicit && p.route != route) || p.parent != "" || !p.connected || p.ctx.Err() != nil {
 			return nil
 		}
 	} else if regular >= w.capacity {
@@ -146,17 +149,17 @@ func (w *worker) arm(c *call, until int64) bool {
 
 func (w *worker) command(m message) {
 	if m.Op == "dial" {
-		if !token.MatchString(m.ID) || !strings.HasPrefix(m.ID, "out-") || !number.MatchString(m.Number) || m.Port < 1 || m.Port > 65535 {
+		if !token.MatchString(m.ID) || !strings.HasPrefix(m.ID, "out-") || !number.MatchString(m.Number) || m.Port < 1 || m.Port > 65535 || m.RingMS < 0 || m.RingMS > 45000 || m.MaxSeconds < 0 || m.MaxSeconds > 900 {
 			w.emit(event{Op: "ended", ID: m.ID, Reason: "invalid"})
 			return
 		}
 		var c *call
 		if r := m.Credentials; r != nil {
-			if r.ID != m.Route || !token.MatchString(r.ID) || !number.MatchString(r.DID) || !token.MatchString(r.Login) || len(r.Password) < 1 || len(r.Password) > 256 || m.Until == 0 || m.Parent != "" {
+			if r.ID != m.Route || !token.MatchString(r.ID) || !number.MatchString(r.DID) || !token.MatchString(r.Login) || len(r.Password) < 1 || len(r.Password) > 256 || m.Until == 0 || (m.Parent != "" && m.MaxSeconds == 0) {
 				w.emit(event{Op: "ended", ID: m.ID, Reason: "invalid"})
 				return
 			}
-			c = w.reserveVerified(m.ID, m.Route, "")
+			c = w.reserveVerified(m.ID, m.Route, m.Parent, true)
 		} else {
 			c = w.reserve(m.ID, m.Route, m.Parent)
 		}
@@ -186,6 +189,8 @@ func (w *worker) command(m message) {
 		case c.decision <- m.Op == "accept":
 		default:
 		}
+	case "detach":
+		c.detached.Store(true)
 	case "hangup":
 		c.stop()
 	case "audio", "digit":
@@ -207,7 +212,7 @@ func (w *worker) command(m message) {
 }
 
 func (w *worker) incoming(d *diago.DialogServerSession, r route) {
-	c := w.reserveVerified("in-"+rand.Text(), r.ID, "")
+	c := w.reserveVerified("in-"+rand.Text(), r.ID, "", false)
 	if c == nil {
 		d.Respond(486, "Busy Here", nil)
 		return
@@ -278,7 +283,11 @@ func (w *worker) dial(c *call, msg message) string {
 	opts.Headers = append(opts.Headers, &sip.ToHeader{Address: target})
 	ctx, abort := context.WithCancelCause(context.Background())
 	defer abort(nil)
-	ring, stop := context.WithTimeout(c.ctx, w.ring)
+	limit := w.ring
+	if msg.RingMS > 0 {
+		limit = min(limit, time.Duration(msg.RingMS)*time.Millisecond)
+	}
+	ring, stop := context.WithTimeout(c.ctx, limit)
 	defer stop()
 	d, err := w.dg.NewDialog(target, diago.NewDialogOptions{Transport: "udp"})
 	if err != nil {
@@ -327,6 +336,12 @@ func (w *worker) dial(c *call, msg message) string {
 	// CANCEL and a final 200 can cross. A successful response still needs
 	// an ACK and BYE, not another INVITE or a timeout retry.
 	if d.InviteResponse != nil && d.InviteResponse.IsSuccess() {
+		if msg.MaxSeconds > 0 {
+			// Independent of lease renewals and the Python event loop.
+			deadline := time.AfterFunc(time.Duration(msg.MaxSeconds)*time.Second, c.stop)
+			defer deadline.Stop()
+			c.status = 200
+		}
 		cleanup, done := context.WithTimeout(context.Background(), time.Second)
 		defer done()
 		if err != nil {

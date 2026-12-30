@@ -115,6 +115,13 @@ class PipelineMetricsAggregator(FrameProcessor):
         """Get the aggregated STT usage metrics grouped by processor|||model."""
         return self._stt_usage_metrics
 
+    def cap_duration_at(self, handoff_at: float) -> None:
+        """Exclude time spent finalizing the agent after its media was detached."""
+        if self._start_time is not None:
+            self._stop_time = max(
+                self._start_time, min(self._stop_time or handoff_at, handoff_at)
+            )
+
     def get_call_duration(self) -> int:
         """Get call duration"""
         if self._start_time is None:

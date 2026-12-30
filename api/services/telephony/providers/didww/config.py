@@ -61,6 +61,7 @@ async def preprocess(credentials, existing=None):
     ):
         state.pop("preview", None)
         state.pop("approval", None)
+        state.pop("transfer_policy", None)
     if key and not old.get("api_key"):
         try:
             async with asyncio.timeout(25), httpx.AsyncClient() as http:

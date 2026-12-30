@@ -15,7 +15,7 @@ from api.services.telephony.base import (
 )
 
 from .client import Client, DidwwError, address, require_valid
-from .setup import E164, approved_address, loopback_port
+from .setup import E164, approved_address, loopback_port, transfer_policy
 
 
 async def unavailable(*args, **kwargs):
@@ -187,8 +187,36 @@ class DidwwProvider(TelephonyProvider):
     async def get_call_cost(self, call_id):
         return {}
 
+    LOCAL_TRANSFER = True
+
     def supports_transfers(self):
-        return False
+        return self.validate_config() and transfer_policy(self.config) is not None
+
+    async def transfer_call(
+        self,
+        destination,
+        transfer_id,
+        conference_name,
+        timeout=30,
+        *,
+        workflow_run_id,
+        original_call_sid,
+        on_handoff=None,
+    ):
+        from .transfers import current_session, failed
+
+        session = current_session.get()
+        if (
+            not session
+            or not self.supports_transfers()
+            or session.identity
+            != (self.org, self.config_id, workflow_run_id, original_call_sid)
+            or not transfer_policy(self.config).allows(destination)
+        ):
+            return failed("not_authorized")
+        return await session.transfer(
+            transfer_id, destination, timeout, on_handoff=on_handoff
+        )
 
     @classmethod
     def can_handle_webhook(cls, webhook_data, headers):
@@ -213,5 +241,4 @@ class DidwwProvider(TelephonyProvider):
         return False
 
     verify_inbound_signature = verify_webhook_signature
-    transfer_call = unavailable
     get_webhook_response = handle_websocket = start_inbound_stream = unavailable

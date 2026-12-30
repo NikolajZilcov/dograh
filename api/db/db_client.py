@@ -14,6 +14,7 @@ from api.db.organization_configuration_client import OrganizationConfigurationCl
 from api.db.organization_usage_client import OrganizationUsageClient
 from api.db.reports_client import ReportsClient
 from api.db.sip_attempt_client import SipAttemptClient
+from api.db.sip_transfer_client import SipTransferClient
 from api.db.telephony_configuration_client import TelephonyConfigurationClient
 from api.db.telephony_phone_number_client import TelephonyPhoneNumberClient
 from api.db.telephony_trunk_client import TelephonyTrunkClient
@@ -39,6 +40,7 @@ class DBClient(
     WorkflowCompletionClient,
     WorkflowRunClient,
     SipAttemptClient,
+    SipTransferClient,
     WorkflowRunTextSessionClient,
     UserClient,
     OrganizationClient,

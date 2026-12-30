@@ -1,6 +1,7 @@
 import asyncio
 import re
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from loguru import logger
@@ -282,6 +283,32 @@ class CallConcurrencyService:
         )
         await self.bind_workflow_run(slot, workflow_run_id)
         return slot
+
+    @asynccontextmanager
+    async def transfer_slot(self, organization_id: int, workflow_run_id: int):
+        """Keep both legs counted without replacing the original run mapping."""
+        slot = None
+        try:
+            async with asyncio.timeout(5):
+                slot = await self.acquire_org_slot(
+                    organization_id, source="sip_transfer", timeout=0
+                )
+                active = await self.refresh_workflow_slot(
+                    workflow_run_id, organization_id
+                )
+            yield active
+        finally:
+            if slot is not None:
+                try:
+                    async with asyncio.timeout(2):
+                        await self.release_slot(slot)
+                except Exception as exc:  # noqa: BLE001 - stale slot expiry remains in force
+                    logger.warning(
+                        "Transfer slot release failed ({})", type(exc).__name__
+                    )
+
+    async def refresh_workflow_slot(self, run_id: int, organization_id: int) -> bool:
+        return await rate_limiter.refresh_workflow_slot(run_id, organization_id)
 
     async def unregister_active_call(self, workflow_run_id: int) -> bool:
         """Release the run's slot without ever raising.

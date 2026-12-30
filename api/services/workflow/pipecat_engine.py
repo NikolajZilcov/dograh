@@ -1629,15 +1629,20 @@ class PipecatEngine:
             if tag and tag not in call_tags:
                 call_tags.append(tag)
 
-    async def end_call_with_reason(
+    def start_call_shutdown(
         self, call_status: str, abort_immediately: bool = False
-    ):
-        """Own teardown outside any child tool that retirement may cancel."""
+    ) -> None:
+        """Commit teardown without waiting on a task that may cancel the caller."""
         if self._shutdown_task is None:
             self._shutdown_task = asyncio.create_task(
                 self._end_call(call_status, abort_immediately), name="call-shutdown"
             )
-        await asyncio.shield(self._shutdown_task)
+
+    async def end_call_with_reason(
+        self, call_status: str, abort_immediately: bool = False
+    ):
+        self.start_call_shutdown(call_status, abort_immediately)
+        await self.wait_for_call_shutdown()
 
     async def wait_for_call_shutdown(self) -> None:
         """Wait for teardown started by ``end_call_with_reason`` to finish."""

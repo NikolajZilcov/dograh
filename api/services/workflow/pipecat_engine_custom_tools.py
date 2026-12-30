@@ -20,8 +20,9 @@ from pipecat.utils.enums import EndTaskReason
 
 from api.db import db_client
 from api.enums import ToolCategory, WorkflowRunMode
-from api.services.pipecat.audio_playback import play_audio_loop
+from api.services.pipecat.audio_playback import HoldAudio, play_audio_loop
 from api.services.pipecat.speech_playback import PlaybackOutcome, SpeechPlayback
+from api.services.telephony.base import transfer_tool_enabled
 from api.services.telephony.call_transfer_manager import get_call_transfer_manager
 from api.services.telephony.external_pbx import resolve_external_pbx_field_mappings
 from api.services.telephony.factory import get_telephony_provider_for_run
@@ -209,6 +210,11 @@ class CustomToolManager:
             tools = await db_client.get_tools_by_uuids(tool_uuids, organization_id)
 
             for tool in tools:
+                if (
+                    tool.category == ToolCategory.TRANSFER_CALL.value
+                    and not transfer_tool_enabled.get()
+                ):
+                    continue
                 if tool.category == ToolCategory.CALCULATOR.value:
                     self._register_calculator_handler()
                     logger.debug(
@@ -625,6 +631,7 @@ class CustomToolManager:
                 f"argument_keys={list((function_call_params.arguments or {}).keys())}"
             )
 
+            handoff_committed = False
             try:
                 # Get the transfer call configuration
                 config = tool.definition.get("config", {})
@@ -875,6 +882,71 @@ class CustomToolManager:
                 # Compute conference name from original call SID
                 conference_name = f"transfer-{original_call_sid}"
 
+                if getattr(provider, "LOCAL_TRANSFER", False) is True:
+                    if speech is not None:
+                        await speech.wait()
+                    command = getattr(function_call_params, "tool_call_id", None)
+                    if isinstance(command, str) and command:
+                        transfer_id = str(
+                            uuid.uuid5(
+                                uuid.NAMESPACE_OID, f"{original_call_sid}:{command}"
+                            )
+                        )
+                    details = {
+                        "provider": provider.PROVIDER_NAME,
+                        "destination": destination,
+                        "transfer_id": transfer_id,
+                        "original_call_sid": original_call_sid,
+                        "initiated_at": time.time(),
+                    }
+
+                    def on_handoff(answer):
+                        # Runs in the dial owner, not the cancellable tool. Commit
+                        # the outcome before shutdown can retire this agent.
+                        nonlocal handoff_committed
+                        handoff_committed = True
+                        try:
+                            record = _build_transfer_record({**answer, **details})
+                            self._engine.record_context({"transfer_result": record})
+                            if configured_call_disposition:
+                                self._engine.set_call_disposition(
+                                    configured_call_disposition
+                                )
+                        finally:
+                            self._engine.start_call_shutdown(
+                                EndTaskReason.TRANSFER_CALL.value
+                            )
+
+                    hold = HoldAudio(
+                        sample_rate=self._engine._audio_config.transport_out_sample_rate
+                        if self._engine._audio_config
+                        else 8000,
+                        queue_frame=self._engine._transport_output.queue_frame,
+                    )
+                    self._engine.set_mute_pipeline(True)
+                    try:
+                        hold.start()
+                        result = await provider.transfer_call(
+                            destination=destination,
+                            transfer_id=transfer_id,
+                            conference_name=conference_name,
+                            timeout=timeout_seconds,
+                            workflow_run_id=self._engine._workflow_run_id,
+                            original_call_sid=original_call_sid,
+                            on_handoff=on_handoff,
+                        )
+                        if handoff_committed:
+                            await self._notify_transfer_success(function_call_params)
+                            return
+                    finally:
+                        if not handoff_committed:
+                            self._engine.set_mute_pipeline(False)
+                        await hold.stop()
+                    await self._handle_transfer_result(
+                        {**result, **details}, function_call_params, properties
+                    )
+                    return
+
                 # Store initial transfer context in Redis before provider call to avoid race condition
                 call_transfer_manager = await get_call_transfer_manager()
                 introduction_audio_url = None
@@ -1116,6 +1188,11 @@ class CustomToolManager:
                     )
 
             except Exception as e:
+                if handoff_committed:
+                    logger.warning(
+                        "Post-handoff tool cleanup failed: {}", type(e).__name__
+                    )
+                    return
                 logger.error(
                     f"Transfer call tool '{function_name}' execution failed: {e}"
                 )
@@ -1134,6 +1211,17 @@ class CustomToolManager:
                 )
 
         return transfer_call_handler
+
+    @staticmethod
+    async def _notify_transfer_success(function_call_params, conference_id=None):
+        await function_call_params.result_callback(
+            {
+                "status": "transfer_success",
+                "message": "Transfer destination answered - connecting calls",
+                "conference_id": conference_id,
+            },
+            properties=FunctionCallResultProperties(run_llm=False),
+        )
 
     async def _handle_transfer_result(
         self,
@@ -1183,16 +1271,7 @@ class CustomToolManager:
                 f"Original: {original_call_sid}, Transfer: {transfer_call_sid}"
             )
 
-            # Inform LLM of success and end the call (no further LLM processing needed)
-            response_properties = FunctionCallResultProperties(run_llm=False)
-            await function_call_params.result_callback(
-                {
-                    "status": "transfer_success",
-                    "message": "Transfer destination answered - connecting calls",
-                    "conference_id": conference_id,
-                },
-                properties=response_properties,
-            )
+            await self._notify_transfer_success(function_call_params, conference_id)
 
             # A tool-configured disposition replaces the normal transfer_call
             # fallback only once the destination has actually answered. Stamping
@@ -1236,6 +1315,11 @@ async def load_tool_schemas(
 
         schemas: list[FunctionSchema] = []
         for tool in tools:
+            if (
+                tool.category == ToolCategory.TRANSFER_CALL.value
+                and not transfer_tool_enabled.get()
+            ):
+                continue
             if tool.category == ToolCategory.CALCULATOR.value:
                 # Built-in calculator: return pre-defined schemas
                 for tool_def in get_calculator_tools():

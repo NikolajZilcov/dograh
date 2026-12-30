@@ -535,6 +535,9 @@ def register_event_handlers(
         except Exception as exc:
             logger.warning(f"Failed to close Smart-Turn analyzer gracefully: {exc}")
 
+        handoff_at = getattr(transport, "handoff_at", None)
+        if isinstance(handoff_at, float):
+            pipeline_metrics_aggregator.cap_duration_at(handoff_at)
         usage_info = pipeline_metrics_aggregator.get_all_usage_metrics_serialized()
 
         logger.debug(

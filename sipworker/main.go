@@ -42,6 +42,9 @@ type message struct {
 	Credentials *route
 	Routes      []route
 	Until       int64
+	RingMS      int
+	MaxSeconds  int
+	Bridged     bool
 }
 
 type event struct {

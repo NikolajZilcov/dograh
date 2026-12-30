@@ -102,6 +102,21 @@ class WorkflowCompletionClient(BaseDBClient):
             await session.commit()
             return True
 
+    async def add_qa_usage(
+        self, run_id: int, organization_id: int, llm_delta: dict
+    ) -> None:
+        """QA may outlive other usage writers, including the transfer sweep."""
+        async with self.async_session() as session:
+            run = await session.scalar(
+                self._completion_run_query(run_id, organization_id)
+            )
+            if run is None:
+                return
+            usage = dict(run.usage_info or {})
+            usage["llm"] = merge_llm_usage(usage.get("llm"), llm_delta)
+            run.usage_info = usage
+            await session.commit()
+
     async def finish_final_extraction(
         self,
         run_id: int,

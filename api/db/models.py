@@ -1117,6 +1117,55 @@ class SipCallAttemptModel(Base):
     )
 
 
+class SipTransferLegModel(Base):
+    __tablename__ = "sip_transfer_legs"
+
+    id = Column(String(64), primary_key=True)
+    parent_id = Column(
+        String(96),
+        ForeignKey("sip_call_attempts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    organization_id = Column(Integer, nullable=False)
+    telephony_configuration_id = Column(Integer, nullable=False)
+    worker_id = Column(String(32), nullable=False)
+    from_number = Column(String(16), nullable=False)
+    to_number = Column(String(16), nullable=False)
+    state = Column(String(16), nullable=False)
+    reserved_seconds = Column(Integer, nullable=False)
+    charged_seconds = Column(Integer)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    connected_at = Column(DateTime(timezone=True))
+    ended_at = Column(DateTime(timezone=True))
+    sip_call_id = Column(String)
+    sip_status = Column(Integer)
+    end_reason = Column(String(48))
+    reported_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index(
+            "ix_sip_transfer_parent",
+            "parent_id",
+            unique=True,
+            postgresql_where=text("ended_at IS NULL"),
+        ),
+        Index(
+            "ix_sip_transfer_worker",
+            "worker_id",
+            unique=True,
+            postgresql_where=text("ended_at IS NULL"),
+        ),
+        Index("ix_sip_transfer_budget", "telephony_configuration_id", "ended_at"),
+        Index(
+            "ix_sip_transfer_pending",
+            "lease_expires_at",
+            postgresql_where=text("reported_at IS NULL"),
+        ),
+        Index("ix_sip_transfer_history", "parent_id"),
+    )
+
+
 class WorkflowRunTextSessionModel(Base):
     __tablename__ = "workflow_run_text_sessions"
 

@@ -2470,7 +2470,8 @@ export type DidwwAction = {
     /**
      * Action
      */
-    action: 'check' | 'inbound' | 'outbound' | 'preview' | 'confirm' | 'approve';
+    action: 'check' | 'inbound' | 'outbound' | 'preview' | 'confirm' | 'approve' | 'transfer_policy';
+    transfer_policy?: DidwwTransferPolicy | null;
     /**
      * Number Id
      */
@@ -2603,6 +2604,25 @@ export type DidwwStatus = {
      * Attested Number
      */
     attested_number: string | null;
+    transfer_policy?: DidwwTransferPolicy | null;
+};
+
+/**
+ * DidwwTransferPolicy
+ */
+export type DidwwTransferPolicy = {
+    /**
+     * Destinations
+     */
+    destinations: Array<string>;
+    /**
+     * Max Seconds
+     */
+    max_seconds?: number;
+    /**
+     * Daily Seconds
+     */
+    daily_seconds: number;
 };
 
 /**

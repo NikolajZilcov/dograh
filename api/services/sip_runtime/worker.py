@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import sys
+import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -39,6 +40,8 @@ class Call:
         self.route = route
         self.number = number
         self.sip_call_id = None
+        self.connected_at = None
+        self.handoff_at = None
         self.rtp_port = None
         self.reason = None
         self.status = None
@@ -78,6 +81,8 @@ class Call:
         # for the actual RTP write, including after a cancelled digit sender.
         async with self._writer:
             await asyncio.wait_for(self._digit_sent.wait(), 2)
+            if self.handed_off and not data.get("Bridged"):
+                return True
             if self.ended.is_set():
                 return False
             if op == "digit":
@@ -101,12 +106,27 @@ class Call:
         self._readable.set()
         return True
 
-    async def receive(self):
-        while not self._frames:
+    @property
+    def handed_off(self):
+        return self.handoff_at is not None
+
+    def detach(self):
+        self.handoff_at = time.time()
+        self._frames.clear()
+
+    async def receive(self, *, bridged=False):
+        while not self._frames or (self.handed_off and not bridged):
+            if self.handed_off and not bridged:
+                # The pipeline cancels its reader during teardown. Do not send
+                # a second disconnect/disposition while extraction is running.
+                await asyncio.Future()
             if self.ended.is_set():
                 raise EOFError(self.reason)
             self._readable.clear()
             await self._readable.wait()
+        if bridged:
+            while len(self._frames) > 3 and isinstance(self._frames[0], bytes):
+                self._frames.popleft()
         return self._frames.popleft()
 
     def finish(self, reason):
@@ -232,7 +252,16 @@ class Worker:
             del self._updates[key]
 
     async def start_dial(
-        self, route, number, port, *, parent=None, credentials=None, until=0
+        self,
+        route,
+        number,
+        port,
+        *,
+        parent=None,
+        credentials=None,
+        until=0,
+        ring_ms=0,
+        max_seconds=0,
     ):
         if parent is not None and parent.worker is not self:
             raise ValueError("Transfer belongs to a different worker")
@@ -250,6 +279,8 @@ class Worker:
                 Number=number,
                 Port=port,
                 Parent=parent.id if parent else "",
+                RingMS=ring_ms,
+                MaxSeconds=max_seconds,
             )
             return call
         except BaseException:
@@ -299,6 +330,7 @@ class Worker:
                 if call is None:
                     continue
                 if op == "connected":
+                    call.connected_at = asyncio.get_running_loop().time()
                     call.sip_call_id = event["CallID"]
                     call.rtp_port = event["Port"]
                     call._setup.set()

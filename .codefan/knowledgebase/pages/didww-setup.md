@@ -20,7 +20,7 @@ tested against a fake carrier, not a live account.
 | Carrier HTTP client, pinned API version | `client.py` |
 | Trunk and route logic | `provisioning.py` |
 | Status and action endpoints | `routes.py`, `GET`/`POST /api/v1/telephony/didww/{config_id}/setup` |
-| Readiness checklist, caller-ID approval | `setup.py` |
+| Readiness checklist, caller-ID approval, transfer policy | `setup.py` |
 | Locks, transactions, checkpoints | `api/db/telephony_setup.py`, opened by `TelephonyConfigurationClient.telephony_setup` |
 | Setup card | `ui/src/components/telephony/DidwwSetupCard.tsx` |
 
@@ -34,7 +34,9 @@ tested against a fake carrier, not a live account.
   verify that a replacement key belongs to the same account.
 - `didww_setup` inside the credentials JSON is server-managed. It holds access
   results, trunk intents, generated secrets, the pending preview, the caller-ID
-  approval and receipts of verified routes. Clients cannot set it.
+  approval, the transfer policy and receipts of verified routes. Clients cannot
+  set it directly. Changing any credential clears the preview, approval and
+  transfer policy.
 - Configuration create and update, and the DIDWW routes, use `SecretSafeRoute`.
 - Number sync stores the DID's UUID as provider metadata. Carrier routing and
   managed outbound trunk setup require that UUID. Manual SIP credentials can
@@ -51,6 +53,7 @@ Status needs `SETTINGS_READ`; actions need `TELEPHONY_MANAGE`.
 | `preview` | Reads only; stores a five-minute confirmation token locally |
 | `confirm` | Updates only the previewed DID’s inbound trunk, and only if it differs from the target |
 | `approve` | None; records the owner's caller-ID approval locally. Available only when local testing is enabled |
+| `transfer_policy` | None; saves or removes the phone transfer policy locally. Saving needs local testing and an approved caller ID |
 
 Nothing else writes to DIDWW. Assigning an agent, syncing or deleting in Dograh
 leaves carrier routes and trunks in place.
@@ -61,6 +64,17 @@ The change is verified by reading it back. A simultaneous edit in DIDWW can stil
 race it, because the write is not conditional.
 
 The outbound trunk allows one caller ID and one source IP for SIP and RTP.
+
+## Transfer policy
+
+Phone transfers are off until a policy is saved. It holds:
+
+- `destinations`: 1–100 exact E.164 numbers or prefixes ending in `*`.
+- `max_seconds`: per transfer, 1–900, default 600.
+- `daily_seconds`: rolling 24-hour budget, at least `max_seconds`.
+
+An invalid stored policy counts as off. [[didww-transfers]] explains how the
+limits are applied.
 
 ## Create once, then reconcile
 

@@ -31,6 +31,32 @@ def _owned(key, owner):
     )
 
 
+async def lock_sip_config(session, org, config_id, provider):
+    config = await session.scalar(
+        select(Config)
+        .where(
+            Config.id == config_id,
+            Config.organization_id == org,
+            Config.organization_id.in_(OrganizationModel.active_ids()),
+            Config.inactive.is_(False),
+            Config.provider == provider,
+        )
+        .with_for_update(nowait=True)
+    )
+    numbers = (
+        await session.scalars(
+            select(Number)
+            .where(
+                Number.organization_id == org,
+                Number.telephony_configuration_id == config_id,
+                Number.is_active.is_(True),
+            )
+            .with_for_update(nowait=True)
+        )
+    ).all()
+    return config, numbers
+
+
 class SipAdmissionDeferred(Exception):
     """The transaction has not submitted a call."""
 
@@ -238,28 +264,7 @@ class SipAttemptClient(BaseDBClient):
             )
             .with_for_update(of=Run, nowait=True)
         )
-        config = await session.scalar(
-            select(Config)
-            .where(
-                Config.id == config_id,
-                Config.organization_id == org,
-                Config.organization_id.in_(OrganizationModel.active_ids()),
-                Config.inactive.is_(False),
-                Config.provider == provider,
-            )
-            .with_for_update(nowait=True)
-        )
-        numbers = (
-            await session.scalars(
-                select(Number)
-                .where(
-                    Number.organization_id == org,
-                    Number.telephony_configuration_id == config_id,
-                    Number.is_active.is_(True),
-                )
-                .with_for_update(nowait=True)
-            )
-        ).all()
+        config, numbers = await lock_sip_config(session, org, config_id, provider)
         route = authorize(config.credentials, numbers, row) if config else None
         if row.cancel_requested:
             _end(row, "canceled")

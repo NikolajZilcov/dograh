@@ -36,7 +36,14 @@ from .provisioning import (
     public_ip,
     route_snapshot,
 )
-from .setup import approval_key, eligible_number, loopback_port
+from .setup import (
+    DidwwTransferPolicy,
+    approval_key,
+    approved_address,
+    eligible_number,
+    loopback_port,
+    transfer_policy,
+)
 
 router = APIRouter(prefix="/didww/{config_id}", route_class=SecretSafeRoute)
 
@@ -54,17 +61,27 @@ class DidwwStatus(BaseModel):
     verified_routes: list[str]
     local_testing: bool
     attested_number: str | None
+    transfer_policy: DidwwTransferPolicy | None = None
 
 
 class DidwwAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["check", "inbound", "outbound", "preview", "confirm", "approve"]
+    action: Literal[
+        "check",
+        "inbound",
+        "outbound",
+        "preview",
+        "confirm",
+        "approve",
+        "transfer_policy",
+    ]
+    transfer_policy: DidwwTransferPolicy | None = None
     number_id: int | None = None
     confirmation: str | None = None
 
     @property
     def scope(self) -> SetupScope:
-        if self.action in ("inbound", "check"):
+        if self.action in ("inbound", "check", "transfer_policy"):
             return "configuration"
         if self.action in ("outbound", "approve"):
             return "number"
@@ -92,6 +109,7 @@ def status(credentials):
     receiver = public_ip(os.getenv("DOGRAH_DIDWW_RECEIVER_IP"))
     return DidwwStatus(
         local_testing=bool(loopback_port()),
+        transfer_policy=transfer_policy(credentials),
         attested_number=setup.get("approval", {}).get("address"),
         has_key=bool(credentials.get("api_key")),
         access=setup.get("access", {}),
@@ -241,6 +259,23 @@ async def didww_setup_action(
             ) as selection,
             httpx.AsyncClient() as http,
         ):
+            if action.action == "transfer_policy":
+                credentials = deepcopy(selection.config.credentials)
+                setup = credentials["didww_setup"]
+                if action.transfer_policy:
+                    numbers = await db_client.list_phone_numbers_for_config(config_id)
+                    check(
+                        loopback_port()
+                        and approved_address(
+                            credentials, [n for n in numbers if n.is_active]
+                        ),
+                        "Confirm local test caller ID approval first.",
+                    )
+                    setup["transfer_policy"] = action.transfer_policy.model_dump()
+                else:
+                    setup.pop("transfer_policy", None)
+                await selection.save_credentials(credentials)
+                return DidwwResult(status=status(credentials))
             if action.action == "approve":
                 credentials = deepcopy(selection.config.credentials)
                 numbers = await db_client.list_phone_numbers_for_config(config_id)

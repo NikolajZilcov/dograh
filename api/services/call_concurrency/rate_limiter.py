@@ -411,6 +411,39 @@ class RateLimiter:
             logger.error(f"Error storing workflow slot mapping if absent: {e}")
             return False
 
+    async def refresh_workflow_slot(self, run_id: int, organization_id: int) -> bool:
+        """Extend only a complete, still-live reservation before a handoff."""
+        redis = await self._get_redis()
+        return bool(
+            await redis.eval(
+                """
+            local org, slot, scope = unpack(redis.call('HMGET', KEYS[1], 'org_id', 'slot_id', 'scope_key'))
+            if org ~= ARGV[1] or not slot then return 0 end
+            local counters = {{KEYS[2], slot}, {KEYS[3], org .. ':' .. slot}}
+            if scope then table.insert(counters, {'concurrent_calls:' .. scope, slot}) end
+            local now = tonumber(ARGV[2])
+            local ttl = tonumber(ARGV[3])
+            for _, c in ipairs(counters) do
+                local score = redis.call('ZSCORE', c[1], c[2])
+                if not score or tonumber(score) <= now - ttl then return 0 end
+            end
+            for _, c in ipairs(counters) do
+                redis.call('ZADD', c[1], now, c[2])
+                redis.call('EXPIRE', c[1], 3600)
+            end
+            redis.call('EXPIRE', KEYS[1], ttl)
+            return 1
+            """,
+                3,
+                f"workflow_slot_mapping:{run_id}",
+                f"concurrent_calls:{organization_id}",
+                FLEET_CONCURRENT_KEY,
+                organization_id,
+                time.time(),
+                self.stale_call_timeout,
+            )
+        )
+
     async def has_workflow_slot(self, workflow_run_id: int) -> bool:
         """Recovery must distinguish a missing slot from an unavailable Redis."""
         redis_client = await self._get_redis()

@@ -6,6 +6,7 @@ while keeping business logic decoupled from specific implementations.
 
 import random
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -13,6 +14,10 @@ from api.enums import TelephonyCallStatus
 
 if TYPE_CHECKING:
     from fastapi import WebSocket
+
+
+# Native workers can restrict the tools exposed in their own pipeline context.
+transfer_tool_enabled = ContextVar("transfer_tool_enabled", default=True)
 
 
 TERMINAL_NOT_CONNECTED_STATUSES = frozenset(

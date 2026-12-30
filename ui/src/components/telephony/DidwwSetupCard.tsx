@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { detailFromError } from "@/lib/apiError";
 import { useAuth } from "@/lib/auth";
 
@@ -56,7 +57,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
     return () => { cancelled = true; };
   }, [configId, getAccessToken]);
 
-  async function run(action: DidwwAction["action"]) {
+  async function run(action: DidwwAction["action"], policy?: DidwwAction["transfer_policy"]) {
     if (!canManage || busy) return;
     setBusy(true);
     setError("");
@@ -65,7 +66,8 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
       const result = await didwwSetupAction({
         headers: { Authorization: `Bearer ${token}` },
         path: { config_id: configId },
-        body: { action, number_id: numberId, confirmation: action === "approve" ? selected?.address_normalized : preview?.confirmation },
+        body: action === "transfer_policy" ? { action, transfer_policy: policy } :
+          { action, number_id: numberId, confirmation: action === "approve" ? selected?.address_normalized : preview?.confirmation },
       });
       if (!result.data) {
         setError(detailFromError(result.error));
@@ -174,6 +176,44 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                 )}
               </section>
             </div>
+            {canManage && status.local_testing && (status.attested_number || status.transfer_policy) && (
+              <form className="space-y-3 rounded-md border p-3"
+                key={JSON.stringify([configId, status.transfer_policy])}
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const fields = new FormData(event.currentTarget);
+                  run("transfer_policy", {
+                    destinations: String(fields.get("destinations")).split(/[,\s]+/).filter(Boolean),
+                    max_seconds: Number(fields.get("maximum")),
+                    daily_seconds: Number(fields.get("budget")),
+                  });
+                }}>
+                <h3 className="font-medium">Local phone transfers · {status.transfer_policy ? "Configured" : "Off"}</h3>
+                <p>Each transfer uses another call slot. Only the two parties hear the conversation after answer.</p>
+                <label className="block">Allowed numbers or prefixes (comma-separated)
+                  <Input required name="destinations" placeholder="+14155550123, +4420*"
+                    defaultValue={status.transfer_policy?.destinations.join(", ")} />
+                </label>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label>Maximum seconds per transfer
+                    <Input required type="number" name="maximum" min={1} max={900}
+                      defaultValue={status.transfer_policy?.max_seconds ?? 600} />
+                  </label>
+                  <label>Seconds per rolling 24 hours
+                    <Input required type="number" name="budget" min={1} max={2764800}
+                      defaultValue={status.transfer_policy?.daily_seconds} />
+                  </label>
+                </div>
+                <p>The budget must cover a full transfer. Unconfirmed calls use the full reservation.</p>
+                <div className="flex gap-2">
+                  <Button size="sm" disabled={busy || !status.attested_number}>Save transfer limits</Button>
+                  {status.transfer_policy && (
+                    <Button type="button" size="sm" variant="outline" disabled={busy}
+                      onClick={() => run("transfer_policy", null)}>Disable transfers</Button>
+                  )}
+                </div>
+              </form>
+            )}
             <p className="text-muted-foreground">
               Missing permissions or masked credentials? Use Edit to enter the original SIP username
               and password for either direction. Do not rotate credentials on shared trunks.

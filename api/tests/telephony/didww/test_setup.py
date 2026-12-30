@@ -333,9 +333,25 @@ async def test_approval_is_local_explicit_scoped_and_bound_to_managed_did(
     monkeypatch.setenv("DOGRAH_DIDWW_LOOPBACK_PORT", "5070")
     setattr(account.user, ORGANIZATION_ROLE_ATTR, "viewer")
     await account.act("approve", 403, confirmation=address)
+    policy = {"destinations": ["+1415*"], "daily_seconds": 600}
+    await account.act("transfer_policy", 403, transfer_policy=policy)
     setattr(account.user, ORGANIZATION_ROLE_ATTR, "owner")
     await account.act("approve", 409, confirmation="+14155550101")
+    await account.act("transfer_policy", 409, transfer_policy=policy)
     await account.act("approve", 200, confirmation=address)
+    saved = await account.act("transfer_policy", transfer_policy=policy)
+    assert saved["status"]["transfer_policy"] == {**policy, "max_seconds": 600}
+    for invalid in (
+        {"destinations": []},
+        {"destinations": ["+12"]},
+        {"daily_seconds": 599},
+        {"max_seconds": 901},
+        {"daily_seconds": True},
+    ):
+        await account.act("transfer_policy", 422, transfer_policy={**policy, **invalid})
+    assert (await account.act("transfer_policy", transfer_policy=None))["status"][
+        "transfer_policy"
+    ] is None
     result = (await account.api.get(CONFIGS)).json()["configurations"][0]
     assert not result["is_ready_for_outbound"]
     assert result["ready_for_outbound_test"]

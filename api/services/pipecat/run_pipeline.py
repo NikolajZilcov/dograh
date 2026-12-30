@@ -391,6 +391,7 @@ async def run_pipeline_telephony(
     organization_id: int,
     call_id: str,
     transport_kwargs: dict,
+    after_pipeline=None,
 ) -> None:
     """Run a pipeline for any telephony provider."""
     # Register before any async setup so deploy drains see calls that are still
@@ -408,9 +409,14 @@ async def run_pipeline_telephony(
         )
     finally:
         try:
-            await call_concurrency.unregister_active_call(workflow_run_id)
+            # A native handoff still owns the original call and its capacity.
+            if after_pipeline is not None:
+                await after_pipeline()
         finally:
-            unregister_worker_active_call(workflow_run_id)
+            try:
+                await call_concurrency.unregister_active_call(workflow_run_id)
+            finally:
+                unregister_worker_active_call(workflow_run_id)
 
 
 async def _run_pipeline_telephony_impl(

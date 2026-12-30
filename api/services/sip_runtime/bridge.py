@@ -22,6 +22,38 @@ from .worker import Call
 PACKET_BYTES = 320  # 20 ms of mono 8 kHz int16 PCM
 
 
+async def _forward(source: Call, target: Call):
+    while True:
+        value = await source.receive(bridged=True)
+        if isinstance(value, bytes):
+            sent = await target.send_media(
+                "audio", PCM=base64.b64encode(value).decode("ascii"), Bridged=True
+            )
+        else:
+            sent = await target.send_media("digit", Digit=value, Bridged=True)
+        if not sent:
+            return
+
+
+async def bridge_calls(parent: Call, child: Call):
+    """Use native 8 kHz packets; the Pipecat reader no longer owns the FIFO."""
+    await parent.worker.send("detach", parent.id)
+    pumps = [
+        asyncio.create_task(_forward(parent, child)),
+        asyncio.create_task(_forward(child, parent)),
+    ]
+    try:
+        done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except EOFError:
+        pass
+    finally:
+        for task in pumps:
+            task.cancel()
+        await asyncio.gather(*pumps, return_exceptions=True)
+
+
 class FrameBridge:
     def __init__(self, call: Call, sample_rate: int = 16000):
         self.call = call
@@ -124,7 +156,8 @@ class _CallInput(BaseInputTransport):
             if self._reader is not None:
                 await self.cancel_task(self._reader)
             # One owner, after graceful output drain or immediate cancellation.
-            await self._bridge.call.hangup()
+            if not self._bridge.call.handed_off:
+                await self._bridge.call.hangup()
         finally:
             await super().cleanup()
 
@@ -167,6 +200,7 @@ class CallTransport(BaseTransport):
         super().__init__()
         self._register_event_handler("on_client_connected", sync=True)
         self._register_event_handler("on_client_disconnected", sync=True)
+        self._call = call
         bridge = FrameBridge(call, sample_rate)
         params = TransportParams(
             audio_in_enabled=True,
@@ -179,6 +213,10 @@ class CallTransport(BaseTransport):
         )
         self._input = _CallInput(params, bridge, self)
         self._output = _CallOutput(params, bridge)
+
+    @property
+    def handoff_at(self):
+        return self._call.handoff_at
 
     def input(self) -> BaseInputTransport:
         return self._input

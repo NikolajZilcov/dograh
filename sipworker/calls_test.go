@@ -147,6 +147,24 @@ func TestTransferRequiresActiveOwner(t *testing.T) {
 	}
 }
 
+func TestExplicitTransferIdentity(t *testing.T) {
+	w := worker{ctx: context.Background(), capacity: 1, calls: map[string]*call{}, out: make(chan event, 2)}
+	p := w.reserveVerified("root", "inbound", "", true)
+	if w.reserveVerified("early", "outbound", p.id, true) != nil {
+		t.Fatal("parent not connected")
+	}
+	p.connected = true
+	c := w.reserveVerified("child", "outbound", p.id, true)
+	if c == nil || w.reserveVerified("second", "outbound", p.id, true) != nil {
+		t.Fatal("expected only one explicit transfer")
+	}
+	w.finish(p, "remote")
+	if c.ctx.Err() == nil {
+		t.Fatal("child still active")
+	}
+	w.finish(c, "hangup")
+}
+
 func TestMediaDestinations(t *testing.T) {
 	for body, valid := range map[string]bool{
 		"c=IN IP4 127.0.0.1\r\nm=audio 6000 RTP/AVP 0 101":                   true,

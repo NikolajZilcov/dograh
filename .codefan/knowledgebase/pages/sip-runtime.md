@@ -22,7 +22,7 @@ binary merely has a similar name, `dograh-sip`.
 | --- | --- | --- |
 | Go helper | `sipworker/` (sipgo, Diago) | SIP over UDP, authentication, call slots, RTP, G.711 |
 | Supervisor | `api/services/sip_runtime/worker.py` | Child process, IPC, `Worker` and `Call` |
-| Pipecat adapter | `api/services/sip_runtime/bridge.py` | `FrameBridge`, `CallTransport` |
+| Pipecat adapter, call relay | `api/services/sip_runtime/bridge.py` | `FrameBridge`, `CallTransport`, `bridge_calls` |
 | Entry point | `api/services/sip_runtime/__main__.py` | Runs only when `DOGRAH_SIP_ENABLED=1` |
 
 The package sits outside `api/services/telephony` because importing that package
@@ -42,8 +42,10 @@ the configuration, including route credentials; a `dial` can carry credentials
 for that call only. Nothing goes through arguments or the environment, and stderr
 is discarded.
 
-- Commands: `dial`, `accept`, `reject`, `hangup`, `audio`, `digit`, `routes`,
-  `alive`, `stop`.
+- Commands: `dial`, `accept`, `reject`, `hangup`, `detach`, `audio`, `digit`,
+  `routes`, `alive`, `stop`.
+- `dial` can shorten ringing with `RingMS` (at most 45 s) and cap time after
+  answer with `MaxSeconds` (at most 900). The helper enforces both.
 - Events: `ready`, `incoming`, `connected`, `audio`, `digit`, `digit-sent`,
   `updated`, `invalid`, `ended` (with the SIP status when known).
 - `routes` replaces all inbound routes at once; the helper answers `updated` or
@@ -76,8 +78,9 @@ the call is answered.
 ## Capacity
 
 `capacity` limits ordinary calls (1–32, default 2). One extra slot per helper is
-reserved for a transfer leg, which needs a connected parent on the same route.
-Ending the parent ends the leg. A dial without a free slot ends with reason
+reserved for a transfer leg, which needs a connected parent. The leg must use the
+parent's route unless the `dial` carries its own credentials, which also requires
+`MaxSeconds`. Ending the parent ends the leg. A dial without a free slot ends with reason
 `capacity`.
 
 ## Timeouts
@@ -122,6 +125,19 @@ cancelled. Any other end reason is a permanent pipeline error. An interruption
 drops buffered audio. Input cleanup hangs up the SIP call.
 
 Keypad frames are sent one digit at a time, up to 64 digits per frame.
+
+## Bridging two calls
+
+Transfers ([[didww-transfers]]) take a call away from its pipeline:
+
+- `Call.detach()` clears received audio and digits. Pipeline reads then wait
+  instead of raising a disconnect, pipeline writes are discarded, and input
+  cleanup no longer hangs up the call.
+- `bridge_calls` sends `detach`, so the helper drops agent audio it has already
+  queued. It then relays 8 kHz audio and digits marked `Bridged` until either
+  call ends. The caller of `bridge_calls` must hang up both calls.
+- If a transfer leg's BYE fails, its reason is always `cleanup-failed`, even
+  after a media error. Ordinary calls keep the media error, such as `missing-rtp`.
 
 ## Known limits
 

@@ -11,6 +11,8 @@ from loguru import logger
 from api.db import db_client
 from api.services.pipecat.run_pipeline import run_pipeline_telephony
 from api.services.sip_runtime.worker import Route
+from api.services.telephony.base import transfer_tool_enabled
+from api.services.telephony.factory import get_telephony_provider_by_id
 from api.services.telephony.inbound_call import (
     InboundCall,
     InboundCallEnded,
@@ -20,6 +22,7 @@ from api.tasks.arq import get_arq_redis
 
 from .outcomes import report
 from .setup import E164, approved_address, sip_pair
+from .transfers import TransferSession, current_session
 
 
 def cutoff():
@@ -131,7 +134,7 @@ class Manager:
                     await call.accept(until=until)
                 except ConnectionError:
                     raise InboundCallEnded("SIP caller disconnected") from None
-            await self.media(call, key, run.id, workflow_id, org, until)
+            await self.media(call, key, run.id, workflow_id, org, until, config_id)
         finally:
             if registered:
                 await self.finish(call, key)
@@ -150,20 +153,21 @@ class Manager:
             route.id, number, self.port, credentials=route, until=until
         )
         try:
-            await self.media(call, key, run_id, workflow_id, org, until)
+            await self.media(call, key, run_id, workflow_id, org, until, int(route.id))
         finally:
             await self.finish(call, key)
 
-    async def watch(self, call, key, until):
+    async def watch(self, call, key, until, *, control=None, deadline=None):
+        control = control or db_client.sip_control
         while not call.ended.is_set() and not self.stopping:
             remaining = until / 1000 - time.time()
             if remaining <= 0:
                 break
             renew = remaining <= 10
-            candidate = cutoff()
+            candidate = min(cutoff(), deadline) if deadline else cutoff()
             try:
                 async with asyncio.timeout(min(3, remaining)):
-                    cancel = await db_client.sip_control(key, self.owner, renew=renew)
+                    cancel = await control(key, self.owner, renew=renew)
                     if cancel is not False:
                         break
                     if renew:
@@ -174,7 +178,7 @@ class Manager:
             await asyncio.sleep(min(0.5, max(0, until / 1000 - time.time())))
         await call.hangup()
 
-    async def media(self, call, key, run_id, workflow_id, org, until):
+    async def media(self, call, key, run_id, workflow_id, org, until, config_id):
         watcher = asyncio.create_task(self.watch(call, key, until))
         try:
             try:
@@ -187,15 +191,25 @@ class Manager:
                 or not await db_client.connect_sip(key, self.owner, call.sip_call_id)
             ):
                 return
-            await run_pipeline_telephony(
-                None,
-                provider_name="didww",
-                workflow_id=workflow_id,
-                workflow_run_id=run_id,
-                organization_id=org,
-                call_id=key,
-                transport_kwargs={"native_call": call},
-            )
+            provider = await get_telephony_provider_by_id(config_id, org)
+            session = TransferSession(self, call, org, config_id, run_id, key)
+            token = current_session.set(session)
+            enabled = transfer_tool_enabled.set(provider.supports_transfers())
+            try:
+                await run_pipeline_telephony(
+                    None,
+                    provider_name="didww",
+                    workflow_id=workflow_id,
+                    workflow_run_id=run_id,
+                    organization_id=org,
+                    call_id=key,
+                    transport_kwargs={"native_call": call},
+                    after_pipeline=session.close,
+                )
+            finally:
+                transfer_tool_enabled.reset(enabled)
+                current_session.reset(token)
+                await session.close()
         finally:
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)

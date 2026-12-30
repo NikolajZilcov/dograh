@@ -4,10 +4,48 @@ import hashlib
 import json
 import os
 import re
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from api.services.telephony.registry import ProviderSetupChecklist, SetupStep
 
 E164 = re.compile(r"\+[1-9][0-9]{6,14}")
+
+
+class DidwwTransferPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    destinations: list[
+        Annotated[str, Field(pattern=r"^\+[1-9]([0-9]{6,14}|[0-9]{0,13}\*)$")]
+    ] = Field(min_length=1, max_length=100)
+    max_seconds: int = Field(default=600, ge=1, le=900)
+    daily_seconds: int = Field(ge=1, le=86400 * 32)
+
+    @model_validator(mode="after")
+    def check_budget(self):
+        if self.daily_seconds < self.max_seconds:
+            raise ValueError("Budget must cover at least one full transfer.")
+        return self
+
+    def allows(self, number):
+        return bool(
+            isinstance(number, str)
+            and E164.fullmatch(number)
+            and any(
+                number.startswith(rule[:-1]) if rule.endswith("*") else number == rule
+                for rule in self.destinations
+            )
+        )
+
+
+def transfer_policy(credentials):
+    raw = credentials.get("didww_setup", {}).get("transfer_policy")
+    if raw is not None:
+        try:
+            return DidwwTransferPolicy.model_validate(raw)
+        except ValidationError:
+            return None
+    return None
 
 
 def loopback_port():

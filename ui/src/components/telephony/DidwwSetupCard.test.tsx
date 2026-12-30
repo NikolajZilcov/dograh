@@ -84,6 +84,23 @@ it("confirms only the selected manual number on a local test peer", async () => 
   })));
 });
 
+it("requires explicit transfer limits and can turn them back off", async () => {
+  const local = { ...status, local_testing: true, attested_number: number.address };
+  const policy = { destinations: ["+14155550123", "+4420*"], max_seconds: 600, daily_seconds: 1200 };
+  mocks.status.mockResolvedValue({ data: local });
+  mocks.action.mockResolvedValueOnce({ data: { status: { ...local, transfer_policy: policy } } });
+  render(<DidwwSetupCard {...props} />);
+  fireEvent.change(await screen.findByLabelText(/Allowed numbers/), { target: { value: policy.destinations.join(", ") } });
+  fireEvent.change(screen.getByLabelText(/rolling 24 hours/), { target: { value: "1200" } });
+  fireEvent.click(screen.getByText("Save transfer limits"));
+  fireEvent.click(await screen.findByText("Disable transfers"));
+  await waitFor(() => expect(mocks.action).toHaveBeenCalledTimes(2));
+  expect(mocks.action.mock.calls.map(([request]) => request.body)).toEqual([
+    { action: "transfer_policy", transfer_policy: policy },
+    { action: "transfer_policy", transfer_policy: null },
+  ]);
+});
+
 it("disables confirmation before deployment", async () => {
   const blocked = { ...status, routing_enabled: false };
   mocks.status.mockResolvedValue({ data: blocked });
