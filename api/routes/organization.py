@@ -670,6 +670,7 @@ async def list_telephony_configurations(
             row.provider,
             row.credentials or {},
             active_phone_number_count=len(active),
+            active_numbers=tuple(active),
             inbound_routed_phone_number_count=len(
                 [n for n in active if n.inbound_workflow_id]
             ),
@@ -691,7 +692,11 @@ async def list_telephony_configurations(
                 inactive_since=row.inactive_since,
                 inactive_reason=row.inactive_reason,
                 phone_number_count=len(active),
+                required_caller_id=checklist.required_caller_id if checklist else None,
                 supports_outbound=supports_outbound,
+                ready_for_outbound_test=bool(
+                    checklist and checklist.ready_for_outbound_test and not row.inactive
+                ),
                 is_ready_for_outbound=(
                     checklist.ready_for_outbound if checklist else supports_outbound
                 ),
@@ -980,6 +985,7 @@ async def _detail_response(row) -> TelephonyConfigurationDetail:
             row.provider,
             row.credentials or {},
             active_phone_number_count=len(active),
+            active_numbers=tuple(active),
             inbound_routed_phone_number_count=len(
                 [n for n in active if n.inbound_workflow_id]
             ),

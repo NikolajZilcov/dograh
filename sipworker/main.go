@@ -21,23 +21,27 @@ import (
 )
 
 type settings struct {
-	Port      int
-	Codec     string
-	Capacity  int
-	TimeoutMS int
-	Routes    []route
-	Proxy     bool
+	Port                  int
+	Codec                 string
+	Capacity              int
+	TimeoutMS             int
+	RingMS, IdleMS, AckMS int
+	Routes                []route
+	Proxy                 bool
 }
 
 type message struct {
-	Op     string
-	ID     string
-	Route  string
-	Parent string
-	Number string
-	Port   int
-	PCM    []byte
-	Digit  string
+	Op          string
+	ID          string
+	Route       string
+	Parent      string
+	Number      string
+	Port        int
+	PCM         []byte
+	Digit       string
+	Credentials *route
+	Routes      []route
+	Until       int64
 }
 
 type event struct {
@@ -50,6 +54,7 @@ type event struct {
 	Port   int    `json:",omitempty"`
 	PCM    []byte `json:",omitempty"`
 	Digit  string `json:",omitempty"`
+	Status int    `json:",omitempty"`
 	Reason string `json:",omitempty"`
 }
 
@@ -75,17 +80,19 @@ func configure(cfg settings, addr string) (*gate, map[string]route, media.Codec,
 	if cfg.Capacity < 1 || cfg.Capacity > 32 || cfg.TimeoutMS < 300 || cfg.TimeoutMS > 60000 || len(cfg.Routes) > 64 {
 		return nil, nil, codec, invalid
 	}
-	g := &gate{timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, proxy: cfg.Proxy, routes: map[string]route{}, issued: map[string]challenge{}}
+	g := &gate{timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, proxy: cfg.Proxy, routes: map[string][]route{}, issued: map[string]challenge{}}
 	byID := map[string]route{}
-	logins := map[string]bool{}
+	if cfg.AckMS > 0 {
+		g.timeout = time.Duration(cfg.AckMS) * time.Millisecond
+	}
 	for _, r := range cfg.Routes {
 		target := "sip:" + r.DID + "@" + addr
 		if !token.MatchString(r.ID) || !number.MatchString(r.DID) || !token.MatchString(r.Login) || len(r.Password) < 1 || len(r.Password) > 256 ||
-			logins[r.Login] || byID[r.ID].ID != "" || g.routes[target].ID != "" {
+			byID[r.ID].ID != "" {
 			return nil, nil, codec, invalid
 		}
-		logins[r.Login] = true
-		g.routes[target], byID[r.ID] = r, r
+		g.routes[target] = append(g.routes[target], r)
+		byID[r.ID] = r
 	}
 	return g, byID, codec, nil
 }
@@ -141,9 +148,20 @@ func run() error {
 	defer cancel()
 	w := &worker{ctx: ctx, dg: dg, capacity: cfg.Capacity, timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond,
 		calls: map[string]*call{}, routes: routes, out: make(chan event, 256+(cfg.Capacity+1)*audioWindow)}
+	w.ring, w.idle = w.timeout, w.timeout
+	if cfg.RingMS > 0 {
+		w.ring = time.Duration(cfg.RingMS) * time.Millisecond
+	}
+	if cfg.IdleMS > 0 {
+		w.idle = time.Duration(cfg.IdleMS) * time.Millisecond
+	}
 	dg.HandleFunc(func(d *diago.DialogServerSession) {
-		r := g.routes[d.InviteRequest.Recipient.String()]
-		w.incoming(d, r)
+		verified := d.InviteRequest.GetHeader("X-Dograh-Verified")
+		if verified == nil {
+			d.Respond(403, "Denied", nil)
+			return
+		}
+		w.incoming(d, route{ID: verified.Value()})
 	})
 	sock := &listener{PacketConn: conn, ready: make(chan struct{})}
 	go func() { srv.ServeUDP(sock); cancel() }()
@@ -164,6 +182,19 @@ func run() error {
 			var msg message
 			if json.Unmarshal(scan.Bytes(), &msg) != nil || msg.Op == "stop" {
 				return
+			}
+			if msg.Op == "routes" {
+				cfg.Routes = msg.Routes
+				next, _, _, err := configure(cfg, addr.String())
+				if err != nil {
+					w.emit(event{Op: "invalid", ID: msg.ID})
+					continue
+				}
+				g.mu.Lock()
+				g.routes = next.routes
+				g.mu.Unlock()
+				w.emit(event{Op: "updated", ID: msg.ID})
+				continue
 			}
 			w.command(msg)
 		}

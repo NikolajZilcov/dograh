@@ -25,7 +25,10 @@ from api.services.call_concurrency import (
     call_concurrency,
 )
 from api.services.quota_service import authorize_workflow_run_start
-from api.services.telephony.base import CallInitiationUncertainError
+from api.services.telephony.base import (
+    CallInitiationUncertainError,
+    CallNotSubmittedError,
+)
 from api.services.telephony.factory import get_telephony_provider_by_id
 from api.services.telephony.outbound_call import OutboundAttempt, save_outbound_call
 from api.services.telephony.outbound_readiness import (
@@ -398,7 +401,7 @@ async def _execute_resolved_target(
         await mark_workflow_run_failed(workflow_run.id, f"Failed to initiate call: {e}")
         await call_concurrency.release_workflow_run_slot(workflow_run.id)
         raise HTTPException(
-            status_code=400,
+            status_code=503 if isinstance(e, CallNotSubmittedError) else 400,
             detail=f"Failed to initiate call: {e}",
         )
 

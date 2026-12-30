@@ -1,4 +1,4 @@
-"""DIDWW account setup; no webhook or media path."""
+"""DIDWW account setup and native SIP transport."""
 
 from api.services.telephony.registry import (
     ProviderSpec,

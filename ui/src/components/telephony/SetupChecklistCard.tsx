@@ -65,7 +65,9 @@ export function SetupChecklistCard({
           <div className="flex items-start gap-3 rounded-md border border-amber-300 bg-amber-50 p-4 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-200">
             <AlertTriangle className="h-5 w-5 shrink-0 mt-0.5" />
             <div className="space-y-1 text-sm">
-              <p className="font-medium">Outbound calls will not work yet</p>
+              <p className="font-medium">
+                {checklist.ready_for_outbound_test ? "Local tests only" : "Outbound calls will not work yet"}
+              </p>
               <p>{checklist.outbound_blocked_reason}</p>
             </div>
           </div>

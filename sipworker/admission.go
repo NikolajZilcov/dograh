@@ -33,7 +33,7 @@ type challenge struct {
 	deadline time.Time
 }
 type gate struct {
-	routes  map[string]route
+	routes  map[string][]route
 	timeout time.Duration
 	proxy   bool
 	mu      sync.Mutex
@@ -91,7 +91,10 @@ func (g *gate) allowed(data []byte) bool {
 		return false
 	}
 	if fields[0] == "INVITE" {
-		if _, ok := g.routes[fields[1]]; !ok {
+		g.mu.Lock()
+		_, known := g.routes[fields[1]]
+		g.mu.Unlock()
+		if !known {
 			return false
 		}
 	}
@@ -157,7 +160,9 @@ func profile(nonce string) *digest.Challenge {
 }
 func (g *gate) authenticate(req *sip.Request) (int, sip.Header) {
 	uri := req.Recipient.String()
-	r, ok := g.routes[uri]
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	candidates, ok := g.routes[uri]
 	if !ok || len(req.GetHeaders("To")) != 1 || req.To().Address.String() != uri || len(req.GetHeaders("Call-ID")) != 1 || len(req.GetHeaders("From")) != 1 {
 		return 403, nil
 	}
@@ -170,8 +175,6 @@ func (g *gate) authenticate(req *sip.Request) (int, sip.Header) {
 	if len(hs) > 1 || len(req.GetHeaders(other)) > 0 {
 		return 403, nil
 	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	now := time.Now()
 	for n, v := range g.issued {
 		if !now.Before(v.deadline) {
@@ -196,12 +199,19 @@ func (g *gate) authenticate(req *sip.Request) (int, sip.Header) {
 	if !ok || ch.uri != uri || ch.id != id || c.Cnonce == "" {
 		return 403, nil
 	}
-	expected, err := digest.Digest(profile(c.Nonce), digest.Options{Method: "INVITE", URI: uri, Username: r.Login, Password: r.Password, Cnonce: c.Cnonce, Count: 1})
-	// Intentionally accept only the offline peer's canonical Digest format.
-	if err != nil || subtle.ConstantTimeCompare([]byte(hs[0].Value()), []byte(expected.String())) != 1 {
+	var matches []route
+	for _, r := range candidates {
+		expected, err := digest.Digest(profile(c.Nonce), digest.Options{Method: "INVITE", URI: uri, Username: r.Login, Password: r.Password, Cnonce: c.Cnonce, Count: 1})
+		// Intentionally accept only the offline peer's canonical Digest format.
+		if err == nil && subtle.ConstantTimeCompare([]byte(hs[0].Value()), []byte(expected.String())) == 1 {
+			matches = append(matches, r)
+		}
+	}
+	if len(matches) != 1 || len(req.GetHeaders("X-Dograh-Verified")) != 0 {
 		return 403, nil
 	}
 	req.RemoveHeader(auth)
+	req.AppendHeader(sip.NewHeader("X-Dograh-Verified", matches[0].ID))
 	return 0, nil
 }
 

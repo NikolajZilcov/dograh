@@ -133,12 +133,19 @@ async def test_public_agent_rejects_incomplete_outbound_setup_before_run_creatio
         },
     ],
 )
-def test_trigger_route_uses_api_key_creator_for_attribution(model_overrides):
+@pytest.mark.parametrize("expected_status", [200, 400, 503])
+def test_trigger_route_placement_and_attribution(model_overrides, expected_status):
+    from api.services.telephony.base import CallNotSubmittedError
+
     app = _make_test_app()
     client = TestClient(app)
 
     workflow = _active_workflow(trigger_path="trigger-uuid-123")
     provider = _provider()
+    if expected_status != 200:
+        provider.PROVIDER_NAME = "didww"
+        error = CallNotSubmittedError if expected_status == 503 else ValueError
+        provider.initiate_call.side_effect = error("placement rejected")
     quota_mock = AsyncMock(
         return_value=SimpleNamespace(has_quota=True, error_message="")
     )
@@ -146,6 +153,9 @@ def test_trigger_route_uses_api_key_creator_for_attribution(model_overrides):
     with (
         patch("api.routes.public_agent.db_client") as mock_db,
         patch("api.routes.public_agent.call_concurrency") as mock_concurrency,
+        patch(
+            "api.routes.public_agent.mark_workflow_run_failed", new_callable=AsyncMock
+        ) as fail,
         patch(
             "api.routes.public_agent.authorize_workflow_run_start",
             new=quota_mock,
@@ -188,6 +198,11 @@ def test_trigger_route_uses_api_key_creator_for_attribution(model_overrides):
             json={"phone_number": "+15551234567", "model_overrides": model_overrides},
         )
 
+    if expected_status != 200:
+        assert response.status_code == expected_status
+        mock_concurrency.release_workflow_run_slot.assert_awaited_once_with(501)
+        fail.assert_awaited_once()
+        return
     assert response.status_code == 200
     quota_mock.assert_awaited_once_with(
         workflow_id=workflow.id,

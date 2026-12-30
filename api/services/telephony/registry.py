@@ -127,6 +127,8 @@ class ProviderSetupChecklist:
     steps: List[SetupStep]
     docs_url: Optional[str] = None
     ready_for_inbound: bool | None = None
+    required_caller_id: int | None = None
+    ready_for_outbound_test: bool = False
 
     @classmethod
     def from_steps(
@@ -135,12 +137,22 @@ class ProviderSetupChecklist:
         *,
         docs_url: Optional[str] = None,
         ready_for_inbound: bool | None = None,
+        required_caller_id: int | None = None,
+        test_only: bool = False,
     ) -> "ProviderSetupChecklist":
         blocking = [s for s in steps if s.blocks_outbound and not s.complete]
         return cls(
             ready_for_inbound=ready_for_inbound,
-            ready_for_outbound=not blocking,
-            outbound_blocked_reason=blocking[0].description if blocking else None,
+            required_caller_id=required_caller_id,
+            ready_for_outbound=not blocking and not test_only,
+            ready_for_outbound_test=not blocking and test_only,
+            outbound_blocked_reason=(
+                blocking[0].description
+                if blocking
+                else "Local test peer only. Live calling is unavailable."
+                if test_only
+                else None
+            ),
             steps=steps,
             docs_url=docs_url,
         )
@@ -192,6 +204,7 @@ class ConfigurationSetupState:
     # one trunk — the call path falls back to it — but once there are several
     # there is no way to tell which carrier authorised the number.
     unassigned_active_phone_number_count: int = 0
+    active_numbers: tuple = ()
 
 
 # Pure, synchronous: given the stored credentials and the state above, report

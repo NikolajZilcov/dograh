@@ -1275,15 +1275,21 @@ class CampaignClient(BaseDBClient):
                 await session.rollback()
                 raise e
 
-    async def update_queued_run(self, queued_run_id: int, **kwargs) -> QueuedRunModel:
-        """Update queued run"""
+    async def update_queued_run(
+        self, queued_run_id: int, *, expected_state: str | None = None, **kwargs
+    ) -> QueuedRunModel:
+        """Update queued run unless a guarded transition has lost its claim."""
         async with self.async_session() as session:
             query = select(QueuedRunModel).where(QueuedRunModel.id == queued_run_id)
+            if expected_state is not None:
+                query = query.with_for_update()
             result = await session.execute(query)
             queued_run = result.scalar_one_or_none()
 
             if not queued_run:
                 raise ValueError(f"QueuedRun {queued_run_id} not found")
+            if expected_state is not None and queued_run.state != expected_state:
+                return queued_run
 
             # Update fields
             for key, value in kwargs.items():

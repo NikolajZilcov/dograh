@@ -96,9 +96,9 @@ func TestDigest(t *testing.T) {
 			if name == "moved-to-other-route" {
 				uri = other
 			}
-			r := e.routes[uri]
+			r := e.routes[uri][0]
 			if name == "other-account" {
-				r = e.routes[other]
+				r = e.routes[other][0]
 			}
 			if name == "wrong-secret" {
 				r.Password = "incorrect"

@@ -159,6 +159,19 @@ async def test_campaign_pause_during_rate_wait_defers_contact_and_releases_capac
 
 
 @pytest.mark.asyncio
+async def test_worker_unavailable_defers_unsubmitted_contact(setup_call):
+    from api.services.telephony.base import CallNotSubmittedError
+
+    s = setup_call
+    s.provider.initiate_call.side_effect = CallNotSubmittedError("worker unavailable")
+    assert await s.dispatcher.process_batch(48) == 0
+    assert s.db.update_queued_run.await_args.kwargs["state"] == "queued"
+    assert "scheduled_for" in s.db.update_queued_run.await_args.kwargs
+    assert s.db.update_queued_run.await_args.kwargs["expected_state"] == "processing"
+    s.concurrency.release_workflow_run_slot.assert_awaited_once_with(100)
+
+
+@pytest.mark.asyncio
 async def test_campaign_state_lookup_failure_defers_instead_of_dialing(setup_call):
     s = setup_call
     s.db.get_campaign.side_effect = RuntimeError("DB unavailable")

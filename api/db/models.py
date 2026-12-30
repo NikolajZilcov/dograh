@@ -1073,6 +1073,50 @@ class WorkflowRunModel(Base):
     )
 
 
+class SipCallAttemptModel(Base):
+    __tablename__ = "sip_call_attempts"
+
+    id = Column(String(96), primary_key=True)
+    workflow_run_id = Column(
+        Integer,
+        ForeignKey("workflow_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    queued_run_id = Column(Integer, unique=True)
+    organization_id = Column(Integer, nullable=False)
+    telephony_configuration_id = Column(Integer, nullable=False)
+    direction = Column(String(12), nullable=False)
+    from_number = Column(String(16), nullable=False)
+    to_number = Column(String(16), nullable=False)
+    state = Column(String(16), nullable=False)
+    worker_id = Column(String(32))
+    lease_expires_at = Column(DateTime(timezone=True))
+    dial_before = Column(DateTime(timezone=True))
+    cancel_requested = Column(Boolean, nullable=False, server_default=text("false"))
+    sip_call_id = Column(String)
+    sip_status = Column(Integer)
+    end_reason = Column(String(48))
+    connected_at = Column(DateTime(timezone=True))
+    ended_at = Column(DateTime(timezone=True))
+    report_after = Column(DateTime(timezone=True))
+    reported_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_sip_queue", "dial_before", postgresql_where=text("state = 'queued'")),
+        Index(
+            "ix_sip_lease",
+            "lease_expires_at",
+            postgresql_where=text("state IN ('ringing','dialing','connected')"),
+        ),
+        Index(
+            "ix_sip_report",
+            "report_after",
+            postgresql_where=text("state = 'ended' AND reported_at IS NULL"),
+        ),
+    )
+
+
 class WorkflowRunTextSessionModel(Base):
     __tablename__ = "workflow_run_text_sessions"
 

@@ -71,6 +71,19 @@ it("previews only a selected, assigned DID and submits only after confirmation",
   expect(JSON.stringify(localStorage) + JSON.stringify(sessionStorage)).not.toContain("preview-ticket");
 });
 
+it("confirms only the selected manual number on a local test peer", async () => {
+  const local = { ...status, has_key: false, access: {}, local_testing: true, outbound_credentials: true };
+  mocks.status.mockResolvedValue({ data: local });
+  mocks.action.mockResolvedValue({ data: { status: local } });
+  render(<DidwwSetupCard {...props} numbers={[{ ...number, extra_metadata: {} }]} />);
+  fireEvent.change(await screen.findByLabelText("Setup number"), { target: { value: "9" } });
+  expect(mocks.action).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText(/I confirm DIDWW approval for \+14155550100/));
+  await waitFor(() => expect(mocks.action).toHaveBeenCalledWith(expect.objectContaining({
+    path: { config_id: 5 }, body: { action: "approve", number_id: 9, confirmation: number.address_normalized },
+  })));
+});
+
 it("disables confirmation before deployment", async () => {
   const blocked = { ...status, routing_enabled: false };
   mocks.status.mockResolvedValue({ data: blocked });

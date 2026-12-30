@@ -27,6 +27,9 @@ class Settings:
     capacity: int = 2
     timeout_ms: int = 5000
     proxy: bool = False
+    ring_ms: int = 0
+    idle_ms: int = 0
+    ack_ms: int = 0
 
 
 class Call:
@@ -38,6 +41,7 @@ class Call:
         self.sip_call_id = None
         self.rtp_port = None
         self.reason = None
+        self.status = None
         self._setup = asyncio.Event()
         self.ended = asyncio.Event()
         self._frames: deque[bytes | str] = deque(maxlen=32)
@@ -46,8 +50,8 @@ class Call:
         self._digit_sent = asyncio.Event()
         self._digit_sent.set()
 
-    async def accept(self):
-        await self.worker.send("accept", self.id)
+    async def accept(self, *, until=0):
+        await self.worker.send("accept", self.id, Until=until)
         return await self.connected()
 
     async def reject(self):
@@ -55,7 +59,8 @@ class Call:
 
     async def connected(self):
         try:
-            await asyncio.wait_for(self._setup.wait(), self.worker.timeout + 1)
+            # Allow the helper to drain a crossing INVITE final and BYE.
+            await asyncio.wait_for(self._setup.wait(), self.worker.timeout + 3)
         except (TimeoutError, asyncio.CancelledError):
             if self.worker.ready.is_set():
                 await self.hangup()
@@ -122,7 +127,10 @@ def executable() -> Path:
 class Worker:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.timeout = settings.timeout_ms / 1000
+        self.timeout = (
+            max(settings.ring_ms, settings.timeout_ms, settings.ack_ms) / 1000
+        )
+        self._updates = {}
         self.port = None
         self.ready = asyncio.Event()
         self.stopped = asyncio.Event()
@@ -151,6 +159,9 @@ class Worker:
                     "Capacity": self.settings.capacity,
                     "TimeoutMS": self.settings.timeout_ms,
                     "Proxy": self.settings.proxy,
+                    "RingMS": self.settings.ring_ms,
+                    "IdleMS": self.settings.idle_ms,
+                    "AckMS": self.settings.ack_ms,
                 }
             )
             async with asyncio.timeout(5):
@@ -206,6 +217,23 @@ class Worker:
         await self._write({"Op": op, "ID": call_id, **data})
 
     async def dial(self, route, number, port, *, parent: Call | None = None):
+        call = await self.start_dial(route, number, port, parent=parent)
+        return await call.connected()
+
+    async def refresh(self, routes):
+        key = uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self._updates[key] = future
+        try:
+            await self.send("routes", key, Routes=[asdict(r) for r in routes])
+            if not await asyncio.wait_for(future, 2):
+                raise ValueError("Invalid SIP routes")
+        finally:
+            del self._updates[key]
+
+    async def start_dial(
+        self, route, number, port, *, parent=None, credentials=None, until=0
+    ):
         if parent is not None and parent.worker is not self:
             raise ValueError("Transfer belongs to a different worker")
         if len(self._calls) >= self.settings.capacity + 1:
@@ -217,13 +245,16 @@ class Worker:
                 "dial",
                 call.id,
                 Route=route,
+                Credentials=asdict(credentials) if credentials else None,
+                Until=until,
                 Number=number,
                 Port=port,
                 Parent=parent.id if parent else "",
             )
-            return await call.connected()
+            return call
         except BaseException:
-            self._calls.pop(call.id, None)
+            if self.ready.is_set():
+                await call.hangup()
             raise
 
     async def incoming(self):
@@ -249,6 +280,11 @@ class Worker:
             while line := await stream.readline():
                 event = json.loads(line)
                 op, key = event["Op"], event["ID"]
+                if op in ("invalid", "updated"):
+                    pending = self._updates.get(key)
+                    if pending and not pending.done():
+                        pending.set_result(op == "updated")
+                    continue
                 if op == "incoming":
                     if self._incoming.full() or not self.ready.is_set():
                         if self.ready.is_set():
@@ -267,6 +303,7 @@ class Worker:
                     call.rtp_port = event["Port"]
                     call._setup.set()
                 elif op == "ended":
+                    call.status = event.get("Status")
                     self._calls.pop(key).finish(event["Reason"])
                 elif op == "digit-sent":
                     call._digit_sent.set()

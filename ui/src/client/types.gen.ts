@@ -2470,7 +2470,7 @@ export type DidwwAction = {
     /**
      * Action
      */
-    action: 'check' | 'inbound' | 'outbound' | 'preview' | 'confirm';
+    action: 'check' | 'inbound' | 'outbound' | 'preview' | 'confirm' | 'approve';
     /**
      * Number Id
      */
@@ -2595,6 +2595,14 @@ export type DidwwStatus = {
      * Verified Routes
      */
     verified_routes: Array<string>;
+    /**
+     * Local Testing
+     */
+    local_testing: boolean;
+    /**
+     * Attested Number
+     */
+    attested_number: string | null;
 };
 
 /**
@@ -5366,6 +5374,14 @@ export type ProviderSetupChecklist = {
      * Ready For Inbound
      */
     ready_for_inbound?: boolean | null;
+    /**
+     * Required Caller Id
+     */
+    required_caller_id?: number | null;
+    /**
+     * Ready For Outbound Test
+     */
+    ready_for_outbound_test?: boolean;
 };
 
 /**
@@ -6579,6 +6595,10 @@ export type TelephonyConfigurationListItem = {
      */
     phone_number_count?: number;
     /**
+     * Required Caller Id
+     */
+    required_caller_id?: number | null;
+    /**
      * Supports Outbound
      */
     supports_outbound?: boolean;
@@ -6586,6 +6606,10 @@ export type TelephonyConfigurationListItem = {
      * Is Ready For Outbound
      */
     is_ready_for_outbound?: boolean;
+    /**
+     * Ready For Outbound Test
+     */
+    ready_for_outbound_test?: boolean;
     /**
      * Outbound Blocked Reason
      */

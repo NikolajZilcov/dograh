@@ -8,9 +8,9 @@ category: telephony
 
 Groundwork for direct SIP trunk calling without a PBX. It is off by default and
 **cannot reach a carrier**: signaling and media are restricted to `127.0.0.1`,
-and the packaged entry point starts with no routes. No telephony provider or
-workflow uses it yet; [[didww-setup]] only prepares accounts and trunks.
-Building and packaging: [[sip-helper-build]].
+and the entry point starts with no routes unless `DOGRAH_DIDWW_LOOPBACK_PORT`
+names a local test peer. It then runs the DIDWW call manager described in
+[[didww-calls]]. Building and packaging: [[sip-helper-build]].
 
 This is unrelated to the "Dograh Managed SIP" product documented in
 `docs/integrations/telephony/dograh-sip.mdx`, which uses Cloudonix. The helper
@@ -26,7 +26,8 @@ binary merely has a similar name, `dograh-sip`.
 | Entry point | `api/services/sip_runtime/__main__.py` | Runs only when `DOGRAH_SIP_ENABLED=1` |
 
 The package sits outside `api/services/telephony` because importing that package
-registers every provider. Pipecat is imported only by `bridge.py`.
+registers every provider. The entry point loads the voice runtime and DIDWW
+manager only when the loopback peer port is set.
 
 The Go helper exists because Pipecat's native SIP binding (baresip) does not
 expose enough evidence of the called destination: a changed Request-URI host or
@@ -37,11 +38,18 @@ binding's two-way audio, keypad and hang-up.
 ## IPC
 
 Newline-delimited JSON over the child's stdin and stdout. The first line sent is
-the configuration, including route credentials; nothing goes through arguments
-or the environment, and stderr is discarded.
+the configuration, including route credentials; a `dial` can carry credentials
+for that call only. Nothing goes through arguments or the environment, and stderr
+is discarded.
 
-- Commands: `dial`, `accept`, `reject`, `hangup`, `audio`, `digit`, `stop`.
-- Events: `ready`, `incoming`, `connected`, `audio`, `digit`, `digit-sent`, `ended`.
+- Commands: `dial`, `accept`, `reject`, `hangup`, `audio`, `digit`, `routes`,
+  `alive`, `stop`.
+- Events: `ready`, `incoming`, `connected`, `audio`, `digit`, `digit-sent`,
+  `updated`, `invalid`, `ended` (with the SIP status when known).
+- `routes` replaces all inbound routes at once; the helper answers `updated` or
+  `invalid`.
+- `Until` on `dial`, `accept` and `alive` sets an absolute watchdog cutoff, at most
+  20 s ahead. The helper ends the call if it is not renewed.
 - Audio is 320 bytes per message: 20 ms of mono 8 kHz int16 PCM.
 - Closing stdin stops the helper. It drains for up to 2 s; Python kills it after 3 s.
 - If the helper dies, readiness clears and every call ends as `disconnected`.
@@ -60,15 +68,34 @@ transaction:
 
 After the datagram passes the filter, request middleware challenges the INVITE
 with 401 (407 in proxy mode). Digest nonces are single-use, expire after 5 s,
-and are bound to the URI and Call-ID. Credentials belong to one route. Only
-canonical MD5 `qop=auth` is accepted. Python must then call `accept()` before
+and are bound to the URI and Call-ID. Routes may share a login or number, but the
+credentials must match exactly one route for the dialed number. Only canonical
+MD5 `qop=auth` is accepted. Python must then call `accept()` before
 the call is answered.
 
 ## Capacity
 
 `capacity` limits ordinary calls (1–32, default 2). One extra slot per helper is
 reserved for a transfer leg, which needs a connected parent on the same route.
-Ending the parent ends the leg.
+Ending the parent ends the leg. A dial without a free slot ends with reason
+`capacity`.
+
+## Timeouts
+
+`Settings` has separate limits. The last three fall back to `timeout_ms` when 0.
+
+| Setting | Covers | With the DIDWW manager |
+| --- | --- | --- |
+| `timeout_ms` | Waiting for Python to accept an inbound call | 10 s |
+| `ring_ms` | Outbound ringing | 45 s |
+| `ack_ms` | Waiting for ACK after answering | 5 s |
+| `idle_ms` | No incoming audio or keypad input (`missing-rtp`) | 30 s |
+
+## Cancelling a ringing call
+
+The helper sends CANCEL itself and keeps reading INVITE responses for up to 1 s.
+If an answer crosses the CANCEL, it sends ACK and BYE. Without a final INVITE
+response it reports `unconfirmed-timeout`, never a confirmed cancellation.
 
 ## Backpressure
 
@@ -88,22 +115,19 @@ Stale audio is dropped; control events and keypad input are kept.
 ## Pipecat attachment
 
 `CallTransport(call)` attaches one connected call to one pipeline, resampling
-between 8 kHz and the pipeline rate (16 kHz by default). Remote hang-up pushes
-`CancelWorkerFrame` upstream. Input cleanup hangs up the SIP call.
+between 8 kHz and the pipeline rate (16 kHz by default). It raises
+`on_client_connected` and, for a remote or local hang-up,
+`on_client_disconnected`; a local one passes `local_stop=True`, recorded as system
+cancelled. Any other end reason is a permanent pipeline error. An interruption
+drops buffered audio. Input cleanup hangs up the SIP call.
+
+Keypad frames are sent one digit at a time, up to 64 digits per frame.
 
 ## Known limits
 
 Resolve these before carrier use:
 
-- `timeout_ms` covers admission, ringing, ACK and media idle. Only decoded audio
-  resets the idle timer (`missing-rtp`).
 - Inbound G.711 packets must be exactly 160 bytes (20 ms).
-- Repeated digits with no audio between them can share an RTP timestamp, so a
-  receiver may merge them.
-- A very long digit sequence in one frame may exceed Pipecat's write timeout.
-- End reasons can be lost or imprecise: cancelling while ringing reports
-  `timeout`, shutdown can lose `ended` events, a failed hang-up can mask a setup
-  error, and `CancelWorkerFrame` carries no reason.
 - The Digest and header rules match the offline test peer, not a verified carrier
   profile.
 

@@ -1,9 +1,13 @@
 import asyncio
 import re
+from uuid import uuid4
 
 import httpx
 
 from api.services.telephony.base import (
+    CallInitiationResult,
+    CallInitiationUncertainError,
+    CallNotSubmittedError,
     ProviderPhoneNumber,
     ProviderPhoneNumberLookupError,
     ProviderSyncResult,
@@ -11,6 +15,7 @@ from api.services.telephony.base import (
 )
 
 from .client import Client, DidwwError, address, require_valid
+from .setup import E164, approved_address, loopback_port
 
 
 async def unavailable(*args, **kwargs):
@@ -19,10 +24,24 @@ async def unavailable(*args, **kwargs):
 
 class DidwwProvider(TelephonyProvider):
     PROVIDER_NAME = "didww"
+    SUPPORTS_ATTEMPT_ID = True
 
     def __init__(self, config):
         self.config = config
-        self.from_numbers = config.get("from_numbers", [])
+        self.org = config.get("organization_id")
+        self.config_id = config.get("telephony_configuration_id")
+        address = approved_address(config)
+        self.from_numbers = (
+            [address]
+            if address
+            and address in config.get("from_numbers", [])
+            and (
+                config.get("didww_setup", {}).get("outbound")
+                or address == config.get("default_from_number")
+                or len(config["from_numbers"]) == 1
+            )
+            else []
+        )
 
     async def list_provider_phone_numbers(self):
         key = self.config.get("api_key")
@@ -67,7 +86,106 @@ class DidwwProvider(TelephonyProvider):
         return ProviderSyncResult(True)
 
     def validate_config(self):
-        return False
+        return bool(
+            self.org and self.config_id and loopback_port() and self.from_numbers
+        )
+
+    async def initiate_call(
+        self,
+        to_number=None,
+        webhook_url=None,
+        workflow_run_id=None,
+        from_number=None,
+        *,
+        organization_id=None,
+        attempt_id=None,
+        **kwargs,
+    ):
+        from api.db import db_client
+        from api.db.sip_attempt_client import SipAdmissionDeferred
+        from api.tasks.arq import get_arq_redis
+
+        if not self.validate_config():
+            raise CallNotSubmittedError("DIDWW local testing is unavailable.")
+        if (
+            not attempt_id
+            or not workflow_run_id
+            or organization_id != self.org
+            or not E164.fullmatch(to_number or "")
+            or (from_number is not None and from_number not in self.from_numbers)
+        ):
+            raise ValueError(
+                "Invalid DIDWW call configuration, destination or caller ID"
+            )
+        try:
+            async with asyncio.timeout(2):
+                redis = await get_arq_redis()
+                capacity = int(await redis.get(f"sip:didww:loopback:{loopback_port()}"))
+                online = 1 <= capacity <= 32
+        except Exception:  # noqa: BLE001 - no submission occurred
+            online = False
+        if not online:
+            raise CallNotSubmittedError("DIDWW test worker unavailable")
+        key = "didww-out-" + uuid4().hex
+        caller = self.from_numbers[0]
+        submission = asyncio.create_task(
+            db_client.submit_sip(
+                key,
+                workflow_run_id,
+                self.org,
+                self.config_id,
+                self.PROVIDER_NAME,
+                attempt_id,
+                caller,
+                to_number,
+                capacity,
+            )
+        )
+        try:
+            await asyncio.shield(submission)
+        except asyncio.CancelledError:
+            await asyncio.gather(submission, return_exceptions=True)
+            raise
+        except SipAdmissionDeferred:
+            raise CallNotSubmittedError("SIP admission deferred") from None
+        except ValueError:
+            raise
+        except Exception:  # noqa: BLE001 - resolve a possibly committed submission
+            try:
+                row = await db_client.sip_attempt(key, self.org, self.config_id)
+            except Exception:  # noqa: BLE001 - readback unavailable
+                raise CallInitiationUncertainError(
+                    "SIP submission not confirmed"
+                ) from None
+            if row is None:
+                raise CallInitiationUncertainError(
+                    "SIP submission not confirmed"
+                ) from None
+        return CallInitiationResult(key, "queued", caller)
+
+    async def get_call_status(self, call_id):
+        from api.db import db_client
+
+        from .outcomes import status_for
+
+        row = await db_client.sip_attempt(call_id, self.org, self.config_id)
+        return {"status": status_for(row) if row else None}
+
+    async def call_has_ended(self, call_id):
+        from api.db import db_client
+
+        from .outcomes import UNCERTAIN
+
+        row = await db_client.sip_attempt(call_id, self.org, self.config_id)
+        return bool(row and row.reported_at and row.end_reason not in UNCERTAIN)
+
+    async def hangup(self, call_id):
+        from api.db import db_client
+
+        return await db_client.cancel_sip(call_id, self.org, self.config_id)
+
+    async def get_call_cost(self, call_id):
+        return {}
 
     def supports_transfers(self):
         return False
@@ -95,5 +213,5 @@ class DidwwProvider(TelephonyProvider):
         return False
 
     verify_inbound_signature = verify_webhook_signature
-    initiate_call = get_call_status = get_call_cost = transfer_call = unavailable
+    transfer_call = unavailable
     get_webhook_response = handle_websocket = start_inbound_stream = unavailable

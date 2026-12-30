@@ -88,6 +88,17 @@ it('blocks campaign creation when only a setup-only configuration exists', async
     expect(screen.queryByText(/DIDWW/)).toBeNull();
 });
 
+it('never selects a local peer by default for a campaign', async () => {
+    const local = { ...didww, ready_for_outbound_test: true, is_default_outbound: true };
+    mocks.configList.mockResolvedValue({ data: { configurations: [local] } });
+    render(<NewCampaignPage />);
+    await screen.findByText('DIDWW (didww) - local test only');
+    fireEvent.change(screen.getByLabelText('Campaign Name'), { target: { value: 'Call campaign' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Select test CSV' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Select test workflow' }));
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create Campaign' }).disabled).toBe(true);
+});
+
 it('offers only callable campaign configurations and skips an unavailable default', async () => {
     mocks.configList.mockResolvedValue({ data: { configurations: [
         didww,

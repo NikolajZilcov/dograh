@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -54,6 +55,17 @@ def append_unique_tags(existing_tags: object, new_tags: object) -> list:
         if tag not in tags:
             tags.append(tag)
     return tags
+
+
+def integration_intent() -> dict:
+    """Let the completion sweep recover missed webhooks without billing."""
+    return {
+        "workflow_completion": {
+            "status": "pending",
+            "created_at": time.time(),
+            "integrations_only": True,
+        }
+    }
 
 
 def merge_run_extra(stored_extra: dict | None, extra: dict) -> dict:
@@ -583,6 +595,7 @@ class WorkflowRunClient(BaseDBClient):
                 "call_tags": append_unique_tags(existing.get("call_tags"), call_tags),
             }
             run.usage_info = usage_info
+            run.extra = merge_run_extra(run.extra, integration_intent())
             run.is_completed = True
             run.state = WorkflowRunState.COMPLETED.value
             await session.commit()

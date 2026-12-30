@@ -75,6 +75,9 @@ async def _recover(run_id: int, organization_id: int, deadline: datetime) -> boo
         )
 
         status = TelephonyCallStatus.from_raw(terminal_call.get("status"))
+        if terminal_call.get("connected"):
+            # A local interruption after answer is not a failed placement.
+            status = None
         if status in TERMINAL_NOT_CONNECTED_STATUSES or (
             status == TelephonyCallStatus.COMPLETED
             and run.state == WorkflowRunState.INITIALIZED.value

@@ -123,6 +123,10 @@ class SIPConnectivityDetails:
     regions: list[SIPRegionDetails]
 
 
+class CallNotSubmittedError(RuntimeError):
+    """The provider was unavailable before submission; safe to defer."""
+
+
 class CallInitiationUncertainError(ConnectionError):
     """The carrier may have placed the call despite an inconclusive response."""
 

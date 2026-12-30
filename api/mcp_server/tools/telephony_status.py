@@ -37,7 +37,8 @@ async def get_telephony_status(workflow_id: int | None = None) -> dict:
 
     Returns three parts. `configurations`: each with id, name, provider,
     active, inactive_reason, is_default, supports_outbound,
-    ready_for_outbound, blocking_reason (null when it can place outbound
+    ready_for_outbound, ready_for_outbound_test (explicit local tests only),
+    blocking_reason (null when it can place outbound
     calls) and setup_steps (key, title, state "done" or "pending",
     blocks_outbound, description). `phone_numbers`: each with id, number,
     type, label, configuration_id, active, is_default_caller_id and
@@ -135,6 +136,7 @@ async def _configuration_status(row: Any, numbers: list[Any]) -> dict:
         row.provider,
         row.credentials or {},
         active_phone_number_count=len(active_numbers),
+        active_numbers=tuple(active_numbers),
         inbound_routed_phone_number_count=len(
             [number for number in active_numbers if number.inbound_workflow_id]
         ),
@@ -175,6 +177,9 @@ async def _configuration_status(row: Any, numbers: list[Any]) -> dict:
             else {}
         ),
         "ready_for_outbound": blocking_reason is None,
+        "ready_for_outbound_test": bool(
+            checklist and checklist.ready_for_outbound_test and not row.inactive
+        ),
         "blocking_reason": blocking_reason,
         "setup_steps": [
             {

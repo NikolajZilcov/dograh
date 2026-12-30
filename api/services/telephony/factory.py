@@ -266,6 +266,7 @@ def get_setup_checklist(
     *,
     active_phone_number_count: int,
     inbound_routed_phone_number_count: int,
+    active_numbers: tuple = (),
     enabled_trunk_count: int = 0,
     unassigned_active_phone_number_count: int = 0,
 ) -> ProviderSetupChecklist | None:
@@ -290,6 +291,7 @@ def get_setup_checklist(
             ConfigurationSetupState(
                 active_phone_number_count=active_phone_number_count,
                 inbound_routed_phone_number_count=inbound_routed_phone_number_count,
+                active_numbers=active_numbers,
                 enabled_trunk_count=enabled_trunk_count,
                 unassigned_active_phone_number_count=(
                     unassigned_active_phone_number_count

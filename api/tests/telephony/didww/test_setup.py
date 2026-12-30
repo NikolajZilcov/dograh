@@ -311,6 +311,44 @@ async def account(world, carrier):
     return world
 
 
+async def test_approval_is_local_explicit_scoped_and_bound_to_managed_did(
+    account, carrier, monkeypatch
+):
+    await account.act("outbound")
+    response = await account.api.put(
+        account.path,
+        json={
+            "config": {
+                "provider": "didww",
+                "outbound_user": "test",
+                "outbound_password": SECRET,
+            }
+        },
+    )
+    assert response.status_code == 200
+    writes = len(carrier.writes)
+    address = "+14155550100"
+    await account.act("approve", 409, confirmation=address)
+    monkeypatch.setenv("DOGRAH_SIP_ENABLED", "1")
+    monkeypatch.setenv("DOGRAH_DIDWW_LOOPBACK_PORT", "5070")
+    setattr(account.user, ORGANIZATION_ROLE_ATTR, "viewer")
+    await account.act("approve", 403, confirmation=address)
+    setattr(account.user, ORGANIZATION_ROLE_ATTR, "owner")
+    await account.act("approve", 409, confirmation="+14155550101")
+    await account.act("approve", 200, confirmation=address)
+    result = (await account.api.get(CONFIGS)).json()["configurations"][0]
+    assert not result["is_ready_for_outbound"]
+    assert result["ready_for_outbound_test"]
+    assert result["required_caller_id"] == account.number
+    assert len(carrier.writes) == writes
+    assert (
+        await account.api.put(account.phone, json={"is_active": False})
+    ).status_code == 200
+    assert not (await account.api.get(CONFIGS)).json()["configurations"][0][
+        "ready_for_outbound_test"
+    ]
+
+
 async def test_access_and_tenant_fences(account, carrier, monkeypatch):
     world = account
     setattr(world.user, ORGANIZATION_ROLE_ATTR, "viewer")

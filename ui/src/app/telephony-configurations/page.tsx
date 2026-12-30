@@ -258,7 +258,7 @@ export default function TelephonyConfigurationsPage() {
                       <div className="flex items-center gap-2">
                         <span className="font-medium truncate">{item.name}</span>
                         <Badge variant="secondary">{item.provider}</Badge>
-                        {item.is_default_outbound && (
+                        {item.is_default_outbound && !item.ready_for_outbound_test && (
                           <Badge className="gap-1">
                             <Star className="h-3 w-3 fill-current" />
                             Default
@@ -275,7 +275,7 @@ export default function TelephonyConfigurationsPage() {
                             className="gap-1 border-amber-400 text-amber-700 dark:border-amber-700 dark:text-amber-400"
                           >
                             <AlertTriangle className="h-3 w-3" />
-                            Setup incomplete
+                            {item.ready_for_outbound_test ? 'Local test only' : 'Setup incomplete'}
                           </Badge>
                         )}
                       </div>

@@ -153,6 +153,42 @@ async def test_didww_assignment_is_not_live_calling(world, as_user):
     assert "private-" not in str(status)
 
 
+async def test_loopback_requires_explicit_selection(world, as_user, monkeypatch):
+    from api.services.telephony.outbound_readiness import (
+        resolve_outbound_configuration_id,
+    )
+    from api.services.telephony.providers.didww.setup import approval_key
+
+    as_user(world.user)
+    monkeypatch.setenv("DOGRAH_SIP_ENABLED", "1")
+    monkeypatch.setenv("DOGRAH_DIDWW_LOOPBACK_PORT", "5070")
+    config = await world.configuration(
+        world.org, "Local", provider="didww", is_default_outbound=True
+    )
+    address = "+14155550100"
+    number = await world.number(world.org, config, address)
+    credentials = {"outbound_user": "test", "outbound_password": "private-digest"}
+    config.credentials = {
+        **credentials,
+        "didww_setup": {
+            "approval": {
+                "number_id": number.id,
+                "address": address,
+                "key": approval_key(credentials, address),
+            }
+        },
+    }
+    status = await get_telephony_status(workflow_id=world.idle_agent.id)
+    entry = status["configurations"][0]
+    assert entry["ready_for_outbound_test"] and not entry["ready_for_outbound"]
+    assert not status["agent"]["can_place_outbound"]
+    assert "Local test peer only" in status["agent"]["place_outbound_reason"]
+    assert await resolve_outbound_configuration_id(config.id, world.org.id) == config.id
+    live = await world.configuration(world.org, "Live")
+    await world.number(world.org, live, "+14155550101")
+    assert await resolve_outbound_configuration_id(None, world.org.id) == live.id
+
+
 async def test_ready_configuration_routes_inbound_and_places_outbound(world, as_user):
     as_user(world.user)
     config = await world.configuration(world.org, "Main line", is_default_outbound=True)

@@ -26,6 +26,7 @@ from api.services.campaign.errors import (
 )
 from api.services.campaign.traffic_split import campaign_split, pick_variant
 from api.services.quota_service import authorize_workflow_run_start
+from api.services.telephony.base import CallNotSubmittedError
 from api.services.telephony.outbound_call import OutboundAttempt
 from api.services.workflow.initial_context import merge_external_initial_context
 from api.services.workflow.run_creation import prepare_workflow_run_inputs
@@ -420,6 +421,9 @@ class CampaignCallDispatcher:
                     workflow_id=workflow_id,
                     organization_id=campaign.organization_id,
                 )
+            except CallNotSubmittedError as exc:
+                attempted = False
+                raise CampaignAdmissionDeferred(str(exc), 30) from exc
             except Exception as exc:
                 initiation_error = exc
                 await self._await_cleanup(
@@ -563,6 +567,8 @@ class CampaignCallDispatcher:
             ):
                 schedule = {}
                 if isinstance(error, CampaignAdmissionDeferred):
+                    schedule["expected_state"] = "processing"
+                    schedule["claimed_at"] = None
                     schedule["scheduled_for"] = datetime.now(UTC) + timedelta(
                         seconds=error.retry_after
                     )

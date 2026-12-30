@@ -14,7 +14,7 @@ import {
 } from '@/client/sdk.gen';
 import type { TelephonyConfigurationListItem, TrafficVariantRequest } from '@/client/types.gen';
 import { PageShell } from '@/components/layout/PageShell';
-import { isCallable } from '@/components/telephony/outbound';
+import { defaultOutbound, isCallable } from '@/components/telephony/outbound';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -104,7 +104,7 @@ export default function NewCampaignPage() {
             if (response.data) {
                 const configs = (response.data.configurations ?? []).filter(isCallable);
                 setTelephonyConfigs(configs);
-                const defaultConfig = configs.find((c) => c.is_default_outbound) ?? configs[0];
+                const defaultConfig = defaultOutbound(configs);
                 setSelectedTelephonyConfigId(defaultConfig ? String(defaultConfig.id) : '');
             }
         } catch (error) {
@@ -389,7 +389,7 @@ export default function NewCampaignPage() {
                                                         value={config.id.toString()}
                                                     >
                                                         {config.name} ({config.provider})
-                                                        {config.is_default_outbound ? ' - default' : ''}
+                                                        {config.ready_for_outbound_test ? ' - local test only' : config.is_default_outbound ? ' - default' : ''}
                                                     </SelectItem>
                                                 ))
                                             )}

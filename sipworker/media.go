@@ -14,6 +14,16 @@ type dialog interface {
 	Hangup(context.Context) error
 }
 
+func writeDigit(writer interface{ WriteDTMF(rune) error }, packets *media.RTPPacketWriter, digit rune) error {
+	if err := writer.WriteDTMF(digit); err != nil {
+		return err
+	}
+	// Diago sends seven 20 ms packets with a fixed timestamp,
+	// including two redundant end packets (40 ms inter-digit gap).
+	packets.DelayTimestamp(7 * 160)
+	return nil
+}
+
 func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (reason string) {
 	defer func() {
 		if d.Context().Err() != nil {
@@ -21,7 +31,9 @@ func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (rea
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			d.Hangup(ctx)
+			if err := d.Hangup(ctx); err != nil && reason == "hangup" {
+				reason = "cleanup-failed"
+			}
 		}
 	}()
 	ms := m.MediaSession()
@@ -53,6 +65,10 @@ func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (rea
 	activity := make(chan struct{}, 1)
 	done := make(chan struct{})
 	reader.OnDTMF(func(key rune) error {
+		select {
+		case activity <- struct{}{}:
+		default:
+		}
 		w.emit(event{Op: "digit", ID: c.id, Digit: string(key)})
 		return nil
 	})
@@ -87,7 +103,7 @@ func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (rea
 		m.Close()
 		<-done
 	}()
-	idle := time.NewTimer(w.timeout)
+	idle := time.NewTimer(w.idle)
 	defer idle.Stop()
 	encoded := make([]byte, 160)
 	for {
@@ -104,10 +120,10 @@ func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (rea
 		case <-idle.C:
 			return "missing-rtp"
 		case <-activity:
-			idle.Reset(w.timeout)
+			idle.Reset(w.idle)
 		case msg := <-c.send:
 			if msg.Op == "digit" {
-				if writer.WriteDTMF(rune(msg.Digit[0])) != nil {
+				if writeDigit(writer, m.RTPPacketWriter, rune(msg.Digit[0])) != nil {
 					return "write"
 				}
 				w.emit(event{Op: "digit-sent", ID: c.id})

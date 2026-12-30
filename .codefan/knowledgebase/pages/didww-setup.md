@@ -1,15 +1,15 @@
 ---
 title: DIDWW account setup
-summary: Setup-only DIDWW provider covering credentials, number sync, trunk provisioning, confirmed DID routing, setup locking, readiness and operator settings. No calls yet.
+summary: DIDWW credentials, number sync, trunk provisioning, confirmed DID routing, caller-ID approval, setup locking, readiness and operator settings. Local test calls only.
 category: telephony
 ---
 
 # DIDWW account setup
 
 The `didww` provider connects an account, syncs numbers and prepares SIP trunks.
-**It cannot place or receive calls yet**: `provider.py` and `transport.py` raise
-on every call and media path, and nothing connects it to [[sip-runtime]]. It uses
-no webhooks. Behavior has been tested against a fake carrier, not a live account.
+**It cannot place or receive live calls yet**: calls work only against a local
+test peer, as described in [[didww-calls]]. It uses no webhooks. Setup has been
+tested against a fake carrier, not a live account.
 
 ## Where things live
 
@@ -20,7 +20,7 @@ no webhooks. Behavior has been tested against a fake carrier, not a live account
 | Carrier HTTP client, pinned API version | `client.py` |
 | Trunk and route logic | `provisioning.py` |
 | Status and action endpoints | `routes.py`, `GET`/`POST /api/v1/telephony/didww/{config_id}/setup` |
-| Readiness checklist | `setup.py` |
+| Readiness checklist, caller-ID approval | `setup.py` |
 | Locks, transactions, checkpoints | `api/db/telephony_setup.py`, opened by `TelephonyConfigurationClient.telephony_setup` |
 | Setup card | `ui/src/components/telephony/DidwwSetupCard.tsx` |
 
@@ -33,12 +33,12 @@ no webhooks. Behavior has been tested against a fake carrier, not a live account
 - Replacing a saved API key requires a new configuration. Dograh cannot
   verify that a replacement key belongs to the same account.
 - `didww_setup` inside the credentials JSON is server-managed. It holds access
-  results, trunk intents, generated secrets, the pending preview and receipts of
-  verified routes. Clients cannot set it.
+  results, trunk intents, generated secrets, the pending preview, the caller-ID
+  approval and receipts of verified routes. Clients cannot set it.
 - Configuration create and update, and the DIDWW routes, use `SecretSafeRoute`.
-- Number sync stores the DID's UUID as provider metadata. A manually added number
-  has none, so it cannot be routed or used as an outbound trunk's caller ID until
-  a sync finds it.
+- Number sync stores the DID's UUID as provider metadata. Carrier routing and
+  managed outbound trunk setup require that UUID. Manual SIP credentials can
+  use an approved default or sole active number for local tests without a sync.
 
 ## Actions
 
@@ -50,6 +50,7 @@ Status needs `SETTINGS_READ`; actions need `TELEPHONY_MANAGE`.
 | `inbound`, `outbound` | Creates the trunk once, or verifies the existing one |
 | `preview` | Reads only; stores a five-minute confirmation token locally |
 | `confirm` | Updates only the previewed DID’s inbound trunk, and only if it differs from the target |
+| `approve` | None; records the owner's caller-ID approval locally. Available only when local testing is enabled |
 
 Nothing else writes to DIDWW. Assigning an agent, syncing or deleting in Dograh
 leaves carrier routes and trunks in place.
@@ -92,22 +93,32 @@ cleanup can leave the same state even when no trunk was created.
 
 ## Readiness
 
-API access to outbound trunks does not mean DIDWW approved calling. The checklist
-shows approval as unconfirmed and both directions as not connected, so neither
-direction ever reports ready.
+API access to outbound trunks does not mean DIDWW approved calling. An account
+manager must confirm it with `approve` for one number: the trunk's DID, or for
+manual credentials the default or only active number. The approval is bound to
+the trunk, SIP credentials and number, and stops applying when any of them
+changes. It does not permit live traffic.
 
-Two shared registry additions support this:
+Neither direction ever reports live readiness. With credentials, approval and a
+local test peer in place, `ready_for_outbound_test` is true instead. Such a
+configuration works only when selected explicitly; the API, campaign form and
+call dialog never choose it by default.
+
+Shared registry fields support this:
 
 - `ProviderSpec.setup_actions` marks a provider with its own setup flow. The UI
-  uses it to replace webhook guidance and, in
-  `ui/src/components/telephony/outbound.ts`, to exclude the provider from call and
-  campaign choices. Revisit that exclusion when calling is connected.
+  uses it to replace webhook guidance and leave the provider out of the
+  suggested accounts in the call dialog. Call and campaign choices depend on
+  readiness instead (`ui/src/components/telephony/outbound.ts`).
+- `from_steps(test_only=True)` turns completed steps into test readiness, and
+  `required_caller_id` limits the call dialog to the approved number.
 - `ProviderSetupChecklist.ready_for_inbound` is optional. `None` means not
   reported; `False` stops MCP telephony status from calling an agent reachable.
 
 ## Operator settings
 
-Read from the API environment. Addresses must be public IPv4.
+Read from the API environment. Addresses must be public IPv4. Local test settings
+are in [[didww-calls]].
 
 | Variable | Purpose |
 | --- | --- |
@@ -122,8 +133,10 @@ makes later setup actions for that trunk fail rather than move it.
 
 - The selected number resets when the page refreshes after a successful action.
 - Outbound verification can be disabled without naming the number the trunk uses.
-- Default caller-ID controls still appear on numbers although calling is not
-  connected.
+- Default caller-ID controls still appear on numbers, but an API-managed trunk
+  always uses its own number.
+- The setup card can keep showing an approval that no longer applies. Readiness
+  and calls recheck it.
 
 ## Tests
 

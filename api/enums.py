@@ -71,6 +71,7 @@ class WorkflowRunMode(Enum):
     TELNYX = "telnyx"
     WHATSAPP = "whatsapp"
     DIAL = "dial"
+    DIDWW = "didww"
     WEBRTC = "webrtc"
     SMALLWEBRTC = "smallwebrtc"
     TEXTCHAT = "textchat"
@@ -109,6 +110,7 @@ WORKFLOW_RUN_MODES_BY_CHANNEL: dict[str, tuple[str, ...]] = {
         WorkflowRunMode.TELNYX.value,
         WorkflowRunMode.WHATSAPP.value,
         WorkflowRunMode.DIAL.value,
+        WorkflowRunMode.DIDWW.value,
         WorkflowRunMode.STASIS.value,
         WorkflowRunMode.VOICE.value,
     ),

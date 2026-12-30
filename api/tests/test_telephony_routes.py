@@ -125,19 +125,27 @@ def test_initiate_call_rejects_incomplete_setup_before_run_creation():
 
 
 @pytest.mark.parametrize(
-    "outcome", ["success", "uncertain", "auth_error", "metadata_error"]
+    "outcome",
+    ["success", "uncertain", "auth_error", "metadata_error", "offline", "invalid"],
 )
 def test_initiate_call_uses_authenticated_user_for_shared_org_workflow(outcome):
     from fastapi import HTTPException
 
     uncertain = outcome == "uncertain"
-    from api.services.telephony.base import CallInitiationUncertainError
+    from api.services.telephony.base import (
+        CallInitiationUncertainError,
+        CallNotSubmittedError,
+    )
 
     app = _make_test_app()
     client = TestClient(app)
 
     workflow = _workflow()
     provider = _provider()
+    if outcome in ("offline", "invalid"):
+        provider.PROVIDER_NAME = "didww"
+        error = CallNotSubmittedError if outcome == "offline" else ValueError
+        provider.initiate_call.side_effect = error("placement rejected")
     if uncertain:
         provider.PROVIDER_NAME = "twilio"
         provider.initiate_call.side_effect = CallInitiationUncertainError(
@@ -203,6 +211,12 @@ def test_initiate_call_uses_authenticated_user_for_shared_org_workflow(outcome):
             json={"workflow_id": workflow.id, "phone_number": "+15551234567"},
         )
 
+    if outcome in ("offline", "invalid"):
+        assert response.status_code == (503 if outcome == "offline" else 400)
+        assert response.json()["detail"] == "placement rejected"
+        fail.assert_awaited_once()
+        mock_concurrency.release_workflow_run_slot.assert_awaited_once_with(501)
+        return
     if outcome == "auth_error":
         assert response.status_code == 503
         fail.assert_awaited_once_with(501, "Could not authorize call startup")

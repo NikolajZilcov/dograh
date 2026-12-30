@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from api.constants import AGENT_NOT_STARTED_DISPOSITION
 from api.db import db_client
-from api.db.workflow_run_client import append_unique_tags
+from api.db.workflow_run_client import append_unique_tags, integration_intent
 from api.enums import TelephonyCallStatus, WorkflowRunState
 from api.services.campaign.campaign_call_dispatcher import campaign_call_dispatcher
 from api.services.campaign.campaign_event_publisher import (
@@ -65,11 +65,18 @@ async def _enqueue_integrations_for_unconnected_run(
     """Fire post-call integrations (e.g. webhooks) when a call ends before the
     Pipecat pipeline ever starts.
 
-    Enqueues integrations only -- deliberately *not*
-    ``PROCESS_WORKFLOW_COMPLETION`` -- so an unconnected call still triggers the
-    configured webhooks without incurring platform-usage billing.
+    The terminal write records integrations_only before enqueue so the
+    completion sweep can recover a lost job without billing.
     """
-    await enqueue_job(FunctionNames.RUN_INTEGRATIONS_POST_WORKFLOW_RUN, workflow_run_id)
+    try:
+        await enqueue_job(FunctionNames.PROCESS_WORKFLOW_COMPLETION, workflow_run_id)
+    except Exception as exc:  # noqa: BLE001 - the durable sweep owns recovery
+        logger.warning(
+            "Run {} pending post-call integration sweep ({})",
+            workflow_run_id,
+            type(exc).__name__,
+        )
+        return
     logger.info(
         f"[run {workflow_run_id}] Enqueued post-call integrations after terminal "
         f"telephony status: {status}"
@@ -93,7 +100,12 @@ class StatusCallbackRequest(BaseModel):
     extra: dict = {}
 
 
-async def _process_status_update(workflow_run_id: int, status: StatusCallbackRequest):
+async def _process_status_update(
+    workflow_run_id: int,
+    status: StatusCallbackRequest,
+    *,
+    connected_interruption: bool = False,
+):
     """Process status updates from telephony providers.
 
     Idempotent: handles repeated callbacks (e.g. from both webhook and CDR).
@@ -137,9 +149,35 @@ async def _process_status_update(workflow_run_id: int, status: StatusCallbackReq
             "duration": _duration_seconds(status.duration),
             "call_id": status.call_id,
         }
+        if connected_interruption:
+            logs["terminal_call"]["connected"] = True
     await db_client.update_workflow_run(run_id=workflow_run_id, logs=logs)
 
-    if normalized_status == TelephonyCallStatus.COMPLETED:
+    if connected_interruption:
+        # Keep a running pipeline's disposition. If it never finalizes, voice
+        # recovery will record the interruption under its deadline fence.
+        await campaign_call_dispatcher.release_call_slot(workflow_run_id)
+        if workflow_run.state == WorkflowRunState.INITIALIZED.value:
+            org = workflow_run.workflow.organization_id
+            closed = await db_client.complete_workflow_run_if_initialized(
+                workflow_run_id,
+                org,
+                gathered_context={
+                    "call_disposition": "error",
+                    "mapped_call_disposition": await map_disposition(org, "error"),
+                    "call_status": "error",
+                    "call_id": status.call_id,
+                },
+                call_tags=["call_interrupted"],
+                usage_info={
+                    "call_duration_seconds": _duration_seconds(status.duration)
+                },
+            )
+            if closed:
+                await _enqueue_integrations_for_unconnected_run(
+                    workflow_run_id, "error"
+                )
+    elif normalized_status == TelephonyCallStatus.COMPLETED:
         logger.info(
             f"[run {workflow_run_id}] Call completed with duration: {status.duration}s"
         )
@@ -189,17 +227,9 @@ async def _process_status_update(workflow_run_id: int, status: StatusCallbackReq
                     f"started (run still 'initialized'); marked "
                     f"{AGENT_NOT_STARTED_DISPOSITION}"
                 )
-                try:
-                    await _enqueue_integrations_for_unconnected_run(
-                        workflow_run_id, AGENT_NOT_STARTED_DISPOSITION
-                    )
-                except Exception as e:
-                    # The run is already closed, so a retried callback will
-                    # not come back here: say loudly that its webhooks are lost.
-                    logger.error(
-                        f"[run {workflow_run_id}] Could not enqueue post-call "
-                        f"integrations for {AGENT_NOT_STARTED_DISPOSITION} run: {e}"
-                    )
+                await _enqueue_integrations_for_unconnected_run(
+                    workflow_run_id, AGENT_NOT_STARTED_DISPOSITION
+                )
             else:
                 logger.info(
                     f"[run {workflow_run_id}] Run left 'initialized' while its "
@@ -278,6 +308,7 @@ async def _process_status_update(workflow_run_id: int, status: StatusCallbackReq
             # resolving the disposition. A running pipeline owns completion.
             update_kwargs["expected_state"] = WorkflowRunState.INITIALIZED.value
             update_kwargs["is_completed"] = True
+            update_kwargs["extra"] = integration_intent()
             update_kwargs["state"] = WorkflowRunState.COMPLETED.value
             update_kwargs["usage_info"] = {
                 "call_duration_seconds": _duration_seconds(status.duration)

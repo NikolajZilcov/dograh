@@ -114,6 +114,7 @@ class TelephonyConfigurationListItem(BaseModel):
     inactive_since: datetime | None = None
     inactive_reason: str | None = None
     phone_number_count: int = 0
+    required_caller_id: int | None = None
     # Whether the provider can place calls at all. False for an inbound-only
     # channel, so the UI hides every outbound affordance instead of reporting
     # a setup step the customer can never complete.
@@ -122,6 +123,7 @@ class TelephonyConfigurationListItem(BaseModel):
     # reported by the provider's setup-checklist hook. Providers without one
     # are ready as soon as their credentials are stored, hence the default.
     is_ready_for_outbound: bool = True
+    ready_for_outbound_test: bool = False
     outbound_blocked_reason: str | None = None
     created_at: datetime
     updated_at: datetime

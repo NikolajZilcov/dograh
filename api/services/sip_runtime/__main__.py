@@ -12,6 +12,19 @@ async def serve():
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+    if os.getenv("DOGRAH_DIDWW_LOOPBACK_PORT"):
+        from api.services.pipecat.runtime import voice_runtime
+        from api.services.telephony.providers.didww.calls import Manager
+        from api.services.telephony.providers.didww.setup import loopback_port
+
+        port = loopback_port()
+        if not port:
+            raise SystemExit("Invalid test peer port")
+        settings = Settings(timeout_ms=10000, ring_ms=45000, ack_ms=5000, idle_ms=30000)
+        async with voice_runtime(), Worker(settings) as worker:
+            print(f"SIP loopback listener: {worker.port}", flush=True)
+            await Manager(worker, port).serve(stop)
+        return
     async with Worker(Settings()) as worker:
         print("SIP worker ready (loopback only)", flush=True)
         requested = asyncio.create_task(stop.wait())

@@ -6,14 +6,13 @@ import base64
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
-    CancelWorkerFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     OutputDTMFFrame,
     OutputDTMFUrgentFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
@@ -32,6 +31,11 @@ class FrameBridge:
         self._pending = bytearray()
         self._next_packet = 0.0
         self._digits = asyncio.Lock()
+
+    def interrupt(self):
+        self._pending.clear()
+        self._tx = create_stream_resampler()
+        self._next_packet = 0.0
 
     async def read_frame(self):
         while isinstance(value := await self.call.receive(), str):
@@ -65,6 +69,8 @@ class FrameBridge:
             loop = asyncio.get_running_loop()
             await asyncio.sleep(max(0, self._next_packet - loop.time()))
             self._next_packet = max(loop.time(), self._next_packet) + 0.02
+            if len(self._pending) < PACKET_BYTES:
+                break
             payload = base64.b64encode(self._pending[:PACKET_BYTES]).decode("ascii")
             del self._pending[:PACKET_BYTES]
             if not await self.call.send_media("audio", PCM=payload):
@@ -73,15 +79,17 @@ class FrameBridge:
 
 
 class _CallInput(BaseInputTransport):
-    def __init__(self, params: TransportParams, bridge: FrameBridge):
+    def __init__(self, params: TransportParams, bridge: FrameBridge, transport):
         super().__init__(params)
         self._bridge = bridge
+        self._transport = transport
         self._reader: asyncio.Task | None = None
 
     async def start(self, frame):
         await super().start(frame)
         await self.set_transport_ready(frame)
         if self._reader is None:
+            await self._transport._call_event_handler("on_client_connected", None)
             self._reader = self.create_task(self._receive())
 
     async def _receive(self):
@@ -93,9 +101,23 @@ class _CallInput(BaseInputTransport):
                 else:
                     await self.push_frame(frame)
         except EOFError:
-            await self.push_frame(CancelWorkerFrame(), FrameDirection.UPSTREAM)
+            reason = self._bridge.call.reason
+            if reason == "hangup":
+                await self._transport._call_event_handler(
+                    "on_client_disconnected", None, local_stop=True
+                )
+            elif reason == "remote":
+                await self._transport._call_event_handler(
+                    "on_client_disconnected", None
+                )
+            else:
+                await self.push_error(
+                    f"SIP terminated: {reason}", force_treat_as_permanent=True
+                )
         except (ValueError, RuntimeError, OSError) as exc:
-            await self.push_error("SIP input failed", exception=exc, fatal=True)
+            await self.push_error(
+                "SIP input failed", exception=exc, force_treat_as_permanent=True
+            )
 
     async def cleanup(self):
         try:
@@ -116,6 +138,21 @@ class _CallOutput(BaseOutputTransport):
         await super().start(frame)
         await self.set_transport_ready(frame)
 
+    async def process_frame(self, frame, direction):
+        if isinstance(frame, InterruptionFrame):
+            self._bridge.interrupt()
+        if isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            digits = frame.to_string()
+            if len(digits) > 64:
+                raise ValueError("At most 64 digits per SIP frame")
+            # Pipecat bounds each sender write, not the whole sequence.
+            for digit in digits:
+                part = type(frame).from_string(digit)
+                part.transport_destination = frame.transport_destination
+                await super().process_frame(part, direction)
+            return
+        await super().process_frame(frame, direction)
+
     def _supports_native_dtmf(self) -> bool:
         return True
 
@@ -126,8 +163,10 @@ class _CallOutput(BaseOutputTransport):
 class CallTransport(BaseTransport):
     """Attach an already connected helper call to a single Pipecat pipeline."""
 
-    def __init__(self, call: Call, sample_rate: int = 16000):
+    def __init__(self, call: Call, sample_rate: int = 16000, **options):
         super().__init__()
+        self._register_event_handler("on_client_connected", sync=True)
+        self._register_event_handler("on_client_disconnected", sync=True)
         bridge = FrameBridge(call, sample_rate)
         params = TransportParams(
             audio_in_enabled=True,
@@ -136,8 +175,9 @@ class CallTransport(BaseTransport):
             audio_out_sample_rate=sample_rate,
             audio_out_10ms_chunks=2,
             audio_out_end_silence_secs=0,
+            **options,
         )
-        self._input = _CallInput(params, bridge)
+        self._input = _CallInput(params, bridge, self)
         self._output = _CallOutput(params, bridge)
 
     def input(self) -> BaseInputTransport:

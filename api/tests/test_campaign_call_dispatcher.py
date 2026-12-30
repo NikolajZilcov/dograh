@@ -530,6 +530,16 @@ async def test_campaign_slot_keeps_org_and_campaign_limits():
 
 
 @pytest.mark.asyncio
+async def test_late_admission_deferral_cannot_revive_failed_contact(campaign_data):
+    row = campaign_data.rows[0]
+    await db_client.update_queued_run(row.id, state="failed")
+    result = await db_client.update_queued_run(
+        row.id, expected_state="processing", state="queued", claimed_at=None
+    )
+    assert result.state == "failed"
+
+
+@pytest.mark.asyncio
 async def test_prior_undialed_workflow_does_not_strand_a_reclaimed_contact(
     campaign_data, sessions
 ):

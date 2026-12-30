@@ -67,7 +67,7 @@ async def test_initialized_no_answer_enqueues_workflow_completion(
         "call_id": "call-123",
     }
     mock_enqueue.assert_awaited_once_with(
-        FunctionNames.RUN_INTEGRATIONS_POST_WORKFLOW_RUN, 123
+        FunctionNames.PROCESS_WORKFLOW_COMPLETION, 123
     )
     mock_dispatcher.release_call_slot.assert_awaited_once_with(123)
 
@@ -222,7 +222,7 @@ async def test_completed_call_whose_agent_never_started_is_marked_and_fires_inte
         usage_info={"call_duration_seconds": 11},
     )
     mock_enqueue.assert_awaited_once_with(
-        FunctionNames.RUN_INTEGRATIONS_POST_WORKFLOW_RUN, 321
+        FunctionNames.PROCESS_WORKFLOW_COMPLETION, 321
     )
     mock_dispatcher.release_call_slot.assert_awaited_once_with(321)
 

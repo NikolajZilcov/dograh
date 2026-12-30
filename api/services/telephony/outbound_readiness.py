@@ -32,7 +32,9 @@ class OutboundSetupIncompleteError(OutboundReadinessError):
         )
 
 
-async def _ensure_row_outbound_setup_ready(row: Any, *, db: Any) -> int:
+async def _ensure_row_outbound_setup_ready(
+    row: Any, *, db: Any, explicit: bool = False
+) -> int:
     numbers = await db.list_phone_numbers_for_config(row.id)
     active_numbers = [number for number in numbers if number.is_active]
     spec = registry.get_optional(row.provider)
@@ -53,6 +55,7 @@ async def _ensure_row_outbound_setup_ready(row: Any, *, db: Any) -> int:
         row.provider,
         row.credentials or {},
         active_phone_number_count=len(active_numbers),
+        active_numbers=tuple(active_numbers),
         inbound_routed_phone_number_count=len(
             [number for number in active_numbers if number.inbound_workflow_id]
         ),
@@ -61,7 +64,11 @@ async def _ensure_row_outbound_setup_ready(row: Any, *, db: Any) -> int:
             [number for number in active_numbers if number.telephony_trunk_id is None]
         ),
     )
-    if checklist is not None and not checklist.ready_for_outbound:
+    if (
+        checklist is not None
+        and not checklist.ready_for_outbound
+        and not (explicit and checklist.ready_for_outbound_test)
+    ):
         raise OutboundSetupIncompleteError(
             row.id,
             row.name,
@@ -92,7 +99,7 @@ async def ensure_outbound_setup_ready(
             f"Telephony configuration {telephony_configuration_id} not found "
             f"for organization {organization_id}"
         )
-    return await _ensure_row_outbound_setup_ready(row, db=db)
+    return await _ensure_row_outbound_setup_ready(row, db=db, explicit=True)
 
 
 async def resolve_outbound_configuration_id(

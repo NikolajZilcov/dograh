@@ -47,6 +47,7 @@ def terminal_call(monkeypatch, no_disposition_mapping):
         state=WorkflowRunState.INITIALIZED.value,
         is_completed=False,
         usage_info={},
+        extra={},
     )
 
     async def get_mapping(channel):
@@ -174,7 +175,7 @@ async def test_channel_destroyed_before_stasis_returns_its_reservation(
     call.notify_completed.assert_awaited_once_with(49, RUN_ID)
     # Unconnected calls trigger integrations without platform call billing.
     call.enqueue.assert_awaited_once_with(
-        FunctionNames.RUN_INTEGRATIONS_POST_WORKFLOW_RUN, RUN_ID
+        FunctionNames.PROCESS_WORKFLOW_COMPLETION, RUN_ID
     )
     if retry_reason:
         call.retry.assert_awaited_once_with(
@@ -222,7 +223,7 @@ async def test_campaign_without_queue_link_still_completes(
     assert call.mappings == {}
     call.notify_completed.assert_awaited_once_with(49, RUN_ID)
     call.enqueue.assert_awaited_once_with(
-        FunctionNames.RUN_INTEGRATIONS_POST_WORKFLOW_RUN, RUN_ID
+        FunctionNames.PROCESS_WORKFLOW_COMPLETION, RUN_ID
     )
 
 

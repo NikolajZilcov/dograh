@@ -190,6 +190,24 @@ async def test_cancelled_digit_keeps_its_slot_until_ack_or_disconnect():
         assert not await second
 
 
+async def test_interruption_drops_partial_packet():
+    from unittest.mock import AsyncMock
+
+    from pipecat.frames.frames import OutputAudioRawFrame
+
+    from api.services.sip_runtime.bridge import FrameBridge
+
+    call = AsyncMock()
+    bridge = FrameBridge(call, 8000)
+    half = OutputAudioRawFrame(audio=bytes(160), sample_rate=8000, num_channels=1)
+    await bridge.write_frame(half)
+    bridge.interrupt()
+    await bridge.write_frame(half)
+    call.send_media.assert_not_awaited()
+    await bridge.write_frame(half)
+    call.send_media.assert_awaited_once()
+
+
 async def test_keypad_sequence_during_speech(helper):
     from pipecat.frames.frames import OutputAudioRawFrame, OutputDTMFUrgentFrame
 
@@ -201,7 +219,7 @@ async def test_keypad_sequence_during_speech(helper):
         out, inc = await connect(caller, callee)
         peer = FrameBridge(out, sample_rate=8000)
         speech = OutputAudioRawFrame(
-            audio=b"\\x00\\x10" * 160 * 40, sample_rate=8000, num_channels=1
+            audio=b"\x00\x10" * 160 * 40, sample_rate=8000, num_channels=1
         )
         async with asyncio.timeout(8), asyncio.TaskGroup() as group:
             digits = group.create_task(
@@ -216,7 +234,7 @@ async def test_keypad_sequence_during_speech(helper):
                 if isinstance(value, str):
                     received += value
                 else:
-                    assert len(value) == 320 and any(value)
+                    assert len(value) == 320 and any(value)  # mono int16
                     packets += 1
                     if 0 < len(received) < len(keys):
                         interleaved = True
@@ -286,6 +304,11 @@ async def test_call_pipeline(helper, disconnect):
             Pipeline([transport.input(), Responder(), transport.output()]),
             enable_rtvi=False,
         )
+
+        @transport.event_handler("on_client_disconnected")
+        async def disconnected(*_):
+            await worker.cancel()
+
         async with asyncio.timeout(5), asyncio.TaskGroup() as group:
             runner = group.create_task(run_pipeline_worker(worker))
             await wait_for_pipeline_worker_started(worker, run_task=runner)
@@ -320,7 +343,7 @@ async def test_capacity_transfer_and_shutdown(helper):
     async with pair(timeout=5000) as (caller, callee):
         first, peer = await connect(caller, callee)
         second, other = await connect(caller, callee)
-        with pytest.raises(ConnectionError, match="busy"):
+        with pytest.raises(ConnectionError, match="capacity"):
             await caller.dial("a", "1002", callee.port)
         transfer, extra = await connect(caller, callee, parent=first)
         with pytest.raises(ConnectionError, match="busy"):
@@ -342,7 +365,7 @@ async def test_wrong_config_unknown_destination_and_missing_rtp(helper):
     async with pair(timeout=600) as (caller, callee):
         with pytest.raises(ConnectionError, match="failed"):
             await caller.dial("a", "1003", callee.port)
-        with pytest.raises(ConnectionError, match="timeout"):
+        with pytest.raises(ConnectionError, match="unconfirmed-timeout"):
             await caller.dial("a", "9999", callee.port)
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(callee.incoming(), 0.1)
@@ -369,6 +392,173 @@ async def test_reject_before_answer_and_remote_busy(helper):
             await connect(caller, single)
             with pytest.raises(ConnectionError, match="busy"):
                 await caller.dial("a", "1002", single.port)
+
+
+async def test_routing_refresh_ambiguity_and_ringing_cancel(helper):
+    async with pair() as (caller, callee), asyncio.timeout(6):
+        original = callee.settings.routes[0]
+        shared = route("1004", original.password, "shared")
+        other = route("1002", "another", "other")
+        await callee.refresh([original, shared, other])
+        out = await caller.start_dial("a", "1002", callee.port)
+        inc = await callee.incoming()
+        assert inc.route == original.id
+        await callee.refresh(
+            [shared, original, route("1002", original.password, "duplicate")]
+        )
+        denied = await caller.start_dial("a", "1002", callee.port)
+        await denied.ended.wait()
+        assert denied.status == 403
+        await out.hangup()
+        await out.ended.wait()
+        assert out.reason == "canceled"
+        await inc.ended.wait()
+        next_call = await caller.start_dial("a", "1004", callee.port)
+        inbound = await callee.incoming()
+        assert inbound.route == "shared"
+        await inbound.reject()
+        await next_call.ended.wait()
+        assert next_call.status == 480
+
+
+async def test_ring_timeout_cancels_the_invitation(helper):
+    async with pair() as (caller, callee), asyncio.timeout(5):
+        out = await caller.start_dial("a", "1002", callee.port)
+        inc = await callee.incoming()
+        await out.ended.wait()
+        await inc.ended.wait()
+        assert out.reason == "timeout"
+
+
+async def test_answer_crossing_cancel_does_not_leave_a_live_dialog(helper):
+    async with pair() as (caller, callee), asyncio.timeout(6):
+        out = await caller.start_dial("a", "1002", callee.port)
+        inc = await callee.incoming()
+        await asyncio.gather(out.hangup(), inc.accept(), return_exceptions=True)
+        await out.ended.wait()
+        await inc.ended.wait()
+        assert out.reason in {"hangup", "canceled"}
+        await connect(caller, callee)
+
+
+@pytest.mark.parametrize("final", ["crossing", "hangup", "missing", "early"])
+async def test_raw_cancel_requires_invite_final(helper, final):
+    loop = asyncio.get_running_loop()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
+        peer.setblocking(False)
+        peer.bind(("127.0.0.1", 0))
+        port = peer.getsockname()[1]
+
+        async def receive(method):
+            data, addr = await loop.sock_recvfrom(peer, 8192)
+            assert data.startswith(method + b" ")
+            return data.decode().split("\r\n"), addr
+
+        def respond(request, code):
+            lines, addr = request
+            headers = [f"SIP/2.0 {code}"]
+            for line in lines:
+                if line.startswith(("Via:", "From:", "Call-ID:", "CSeq:", "To:")):
+                    if line.startswith("To:") and ";tag=" not in line:
+                        line += ";tag=peer"
+                    headers.append(line)
+            headers.append(f"Contact: <sip:1002@127.0.0.1:{port}>")
+            headers.extend(["Content-Length: 0", "", ""])
+            peer.sendto("\r\n".join(headers).encode(), addr)
+
+        settings = Settings((route("1001"),), ring_ms=350)
+        async with Worker(settings) as caller, asyncio.timeout(4):
+            call = await caller.start_dial("a", "1002", port)
+            invite = await receive(b"INVITE")
+            if final == "early":
+                await call.hangup()
+            else:
+                respond(invite, "180 Ringing")
+                if final == "hangup":
+                    await call.hangup()
+                cancel = await receive(b"CANCEL")
+                if final in ("crossing", "hangup"):
+                    respond(invite, "200 OK")
+                respond(cancel, "481 No Transaction")
+                if final in ("crossing", "hangup"):
+                    await receive(b"ACK")
+                    respond(await receive(b"BYE"), "200 OK")
+            await call.ended.wait()
+            if final == "crossing":
+                assert call.reason == "failed"
+            elif final == "hangup":
+                assert call.reason == "canceled"
+            else:
+                assert call.reason == "unconfirmed-timeout"
+
+
+async def test_watchdog_and_independent_media_timeout(helper):
+    import time
+
+    async with (
+        Worker(Settings(timeout_ms=350, idle_ms=4000)) as caller,
+        Worker(Settings((route("1002"),), timeout_ms=350, idle_ms=4000)) as callee,
+        asyncio.timeout(4),
+    ):
+        out = await caller.start_dial(
+            "a",
+            "1002",
+            callee.port,
+            credentials=route("1001"),
+            until=int(time.time() * 1000) + 1200,
+        )
+        inc = await callee.incoming()
+        await inc.accept()
+        await out.connected()
+        await asyncio.sleep(0.6)
+        assert not out.ended.is_set()
+        await out.ended.wait()
+        assert out.reason == "hangup"
+        await inc.ended.wait()
+        assert inc.reason == "remote"
+
+
+async def test_real_sender_long_repeated_digits(helper):
+    from pipecat.frames.frames import OutputDTMFFrame
+    from pipecat.pipeline.pipeline import Pipeline
+    from pipecat.pipeline.worker import PipelineWorker
+    from pipecat.processors.frame_processor import FrameDirection
+
+    from api.services.pipecat.worker_runner import (
+        run_pipeline_worker,
+        wait_for_pipeline_worker_started,
+    )
+    from api.services.sip_runtime.bridge import CallTransport
+
+    async with pair(timeout=20000) as (caller, callee):
+        out, inc = await connect(caller, callee)
+        transport = CallTransport(out, write_timeout_secs=1)
+        keys = "5500#" * 12 + "5500"
+        with pytest.raises(ValueError):
+            await transport.output().process_frame(
+                OutputDTMFFrame.from_string(keys + "5"), FrameDirection.DOWNSTREAM
+            )
+        connected = asyncio.Event()
+
+        @transport.event_handler("on_client_connected")
+        async def ready(*_):
+            connected.set()
+
+        worker = PipelineWorker(
+            Pipeline([transport.input(), transport.output()]), enable_rtvi=False
+        )
+        async with asyncio.timeout(18), asyncio.TaskGroup() as group:
+            runner = group.create_task(run_pipeline_worker(worker))
+            await wait_for_pipeline_worker_started(worker, run_task=runner)
+            assert connected.is_set()
+            await worker.queue_frame(OutputDTMFFrame.from_string(keys))
+            received = ""
+            while len(received) < len(keys):
+                frame = await inc.receive()
+                if isinstance(frame, str):
+                    received += frame
+            assert received == keys
+            await worker.cancel()
 
 
 async def test_second_route_and_parent_cleanup(helper):
@@ -421,8 +611,6 @@ async def test_invalid_settings_and_port_conflict(helper):
     first = route("1001")
     assert first.password not in repr(first)
     for invalid in (
-        Settings((first, route("1001", id="b", login="bob"))),
-        Settings((first, route("1002", id="b"))),
         Settings((first, route("1002", login="bob"))),
         Settings((route("1002@other.invalid"),)),
         Settings(codec="invalid"),

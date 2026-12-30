@@ -41,13 +41,29 @@ beforeEach(() => {
     mocks.call.mockResolvedValue({ data: { message: 'Call initiated' } });
 });
 
-it('recommends only outbound API providers when the only account is setup-only', async () => {
+it('recommends only live outbound API providers when the only account is setup-only', async () => {
     mocks.configs.mockResolvedValue({ data: { configurations: [setupOnly] } });
     render(<PhoneCallDialog open onOpenChange={vi.fn()} workflowId={41} user={{ id: '1' }} />);
     const prompt = await screen.findByText(/Open an account with Twilio,/);
     expect(prompt.textContent).not.toMatch(/DIDWW|Inbound only|SIP connector/);
     expect(screen.queryByRole('button', { name: 'Start Call' })).toBeNull();
     expect(mocks.numbers).not.toHaveBeenCalled();
+});
+
+it('requires explicit selection even for a default local test peer', async () => {
+    mocks.configs.mockResolvedValue({ data: { configurations: [{ ...setupOnly, ready_for_outbound_test: true }] } });
+    render(<PhoneCallDialog open onOpenChange={vi.fn()} workflowId={41} user={{ id: '1' }} />);
+    const start = await screen.findByRole<HTMLButtonElement>('button', { name: 'Start Call' });
+    expect(start.disabled).toBe(true);
+    expect(screen.getByText('Select a configuration')).toBeTruthy();
+    expect(mocks.numbers).not.toHaveBeenCalled();
+});
+
+it('allows a ready configuration with setup actions', async () => {
+    mocks.configs.mockResolvedValue({ data: { configurations: [{ ...setupOnly, is_ready_for_outbound: true }] } });
+    render(<PhoneCallDialog open onOpenChange={vi.fn()} workflowId={41} user={{ id: '1' }} />);
+    await screen.findByRole('button', { name: 'Start Call' });
+    expect(mocks.numbers).toHaveBeenCalledWith({ path: { config_id: setupOnly.id } });
 });
 
 it('loads caller IDs only for a callable account, even with a setup-only default', async () => {

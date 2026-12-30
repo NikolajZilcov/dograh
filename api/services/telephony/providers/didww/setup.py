@@ -1,12 +1,103 @@
 """Report setup progress, never inferred approval or live calling readiness."""
 
+import hashlib
+import json
+import os
+import re
+
 from api.services.telephony.registry import ProviderSetupChecklist, SetupStep
+
+E164 = re.compile(r"\+[1-9][0-9]{6,14}")
+
+
+def loopback_port():
+    value = os.getenv("DOGRAH_DIDWW_LOOPBACK_PORT", "")
+    if (
+        os.getenv("DOGRAH_SIP_ENABLED") == "1"
+        and re.fullmatch("[0-9]{1,5}", value)
+        and 0 < int(value) <= 65535
+    ):
+        return int(value)
+    return None
+
+
+def sip_pair(credentials, direction):
+    if not isinstance(credentials, dict):
+        return None
+    setup = credentials.get("didww_setup", {})
+    if not isinstance(setup, dict):
+        return None
+    trunk = setup.get(direction, {})
+    if not isinstance(trunk, dict) or (trunk and not trunk.get("verified")):
+        return None
+    user = credentials.get(direction + "_user")
+    password = credentials.get(direction + "_password")
+    if not user:
+        user, password = trunk.get("user"), trunk.get("password")
+    if (
+        isinstance(user, str)
+        and re.fullmatch("[a-zA-Z0-9_-]{1,64}", user)
+        and isinstance(password, str)
+        and 0 < len(password.encode()) <= 256
+    ):
+        return user, password
+    return None
+
+
+def eligible_number(credentials, numbers):
+    if not sip_pair(credentials, "outbound"):
+        return None
+    trunk = credentials.get("didww_setup", {}).get("outbound", {})
+    for number in numbers:
+        if not E164.fullmatch(number.address_normalized):
+            continue
+        if trunk:
+            did = (number.extra_metadata or {}).get("provider", {}).get("did_id")
+            if (
+                did
+                and did == trunk.get("did")
+                and number.address_normalized == trunk.get("address")
+            ):
+                return number
+        elif len(numbers) == 1 or number.is_default_caller_id:
+            return number
+    return None
+
+
+def approval_key(credentials, address):
+    binding = [
+        credentials.get("didww_setup", {}).get("outbound"),
+        sip_pair(credentials, "outbound"),
+        address,
+    ]
+    return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+
+
+def approved_address(credentials, numbers=None):
+    state = credentials.get("didww_setup", {})
+    approval = state.get("approval", {})
+    address = approval.get("address")
+    if (
+        not address
+        or not sip_pair(credentials, "outbound")
+        or approval.get("key") != approval_key(credentials, address)
+    ):
+        return None
+    if numbers is not None:
+        selected = eligible_number(credentials, numbers)
+        if (
+            not selected
+            or selected.id != approval.get("number_id")
+            or selected.address_normalized != address
+        ):
+            return None
+    return address
 
 
 def checklist(credentials, local):
     state = credentials.get("didww_setup", {})
     inbound = state.get("inbound", {})
-    outbound = state.get("outbound", {})
+    approved = approved_address(credentials, local.active_numbers)
     return ProviderSetupChecklist.from_steps(
         [
             SetupStep(
@@ -38,23 +129,25 @@ def checklist(credentials, local):
                 "outbound_trunk",
                 "Outbound · SIP credentials",
                 "Prepare a trunk below. If DIDWW masks credentials, enter the original SIP pair in Edit.",
-                bool(outbound.get("password") or credentials.get("outbound_password")),
+                bool(sip_pair(credentials, "outbound")),
                 True,
             ),
             SetupStep(
                 "approval",
-                "Outbound · Approval unconfirmed",
+                "Outbound · Owner approval",
                 "The account owner must verify calling approval in DIDWW. Outbound API access alone is not approval.",
-                False,
+                bool(approved),
                 True,
             ),
             SetupStep(
                 "outbound_runtime",
-                "Outbound · Not connected",
-                "Dograh SIP calling is not connected yet.",
-                False,
+                "Outbound · Local test peer only",
+                "Enable an isolated loopback peer for testing. Live calling is not connected.",
+                bool(loopback_port()),
                 True,
             ),
         ],
         ready_for_inbound=False,
+        test_only=True,
+        required_caller_id=state["approval"]["number_id"] if approved else None,
     )

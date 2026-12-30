@@ -65,7 +65,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
       const result = await didwwSetupAction({
         headers: { Authorization: `Bearer ${token}` },
         path: { config_id: configId },
-        body: { action, number_id: numberId, confirmation: preview?.confirmation },
+        body: { action, number_id: numberId, confirmation: action === "approve" ? selected?.address_normalized : preview?.confirmation },
       });
       if (!result.data) {
         setError(detailFromError(result.error));
@@ -90,7 +90,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
       <CardHeader>
         <CardTitle>DIDWW setup</CardTitle>
         <CardDescription>
-          Calling is not connected yet. Preparing a trunk creates or checks it in DIDWW.
+          Live calling is not connected yet. Preparing a trunk creates or checks it in DIDWW.
           Assigning an agent does not change routing. Deleting here leaves carrier routes and trunks intact.
         </CardDescription>
       </CardHeader>
@@ -110,7 +110,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                 )}
               </div>
             ) : <p>Manual setup. Add an API key in Edit to sync numbers and manage trunks.</p>}
-            {canManage && status.access.dids && (
+            {canManage && (status.access.dids || status.local_testing) && (
               <label className="flex flex-wrap items-center gap-2">
                 Setup number
                 <select
@@ -119,9 +119,9 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                   value={numberId ?? ""}
                   onChange={(event) => setNumberId(Number(event.target.value) || undefined)}
                 >
-                  <option value="">Select a synced number</option>
+                  <option value="">Select a number</option>
                   {active.map((n) => (
-                    <option key={n.id} value={n.id} disabled={!didId(n)}>
+                    <option key={n.id} value={n.id} disabled={!status.local_testing && !didId(n)}>
                       {n.address} · {n.inbound_workflow_name || "No agent"}
                     </option>
                   ))}
@@ -150,7 +150,15 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                 )}
               </section>
               <section className="space-y-2 rounded-md border p-3">
-                <h3 className="font-medium">Outbound · Approval unconfirmed</h3>
+                <h3 className="font-medium">Outbound · {status.attested_number ? "Approval recorded for " + status.attested_number : "Approval unconfirmed"}</h3>
+                {canManage && status.local_testing && status.outbound_credentials && (
+                  <div className="space-y-2">
+                    <p>Local test peer only. Use test credentials and the authorized default or trunk number. This does not enable live calls.</p>
+                    <Button size="sm" disabled={busy || !selected} onClick={() => run("approve")}>
+                      I confirm DIDWW approval for {selected?.address ?? "the selected number"}
+                    </Button>
+                  </div>
+                )}
                 <p>Ask the DIDWW owner to verify calling approval separately from API access.</p>
                 <p>{status.source
                   ? `Restrict SIP and RTP to ${status.source}/32. Only the selected caller ID is allowed.`

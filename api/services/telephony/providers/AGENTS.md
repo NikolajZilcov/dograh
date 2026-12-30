@@ -188,10 +188,11 @@ When agent assignment alone does not establish inbound reachability, pass
 excludes those numbers from its reachability check. Leaving it unset preserves
 the usual active-number and active-configuration checks.
 
-For setup-only providers such as DIDWW, `ProviderSpec.setup_actions` selects
-provider-specific setup instead of webhook instructions. The UI also excludes
-these configurations from outbound phone and campaign choices. Keep carrier
-changes behind explicit actions in the provider's `routes.py`, not number sync
+`ProviderSpec.setup_actions` selects provider-specific setup instead of webhook
+instructions. It does not determine outbound availability. Phone and campaign
+choices use capability and readiness. DIDWW reports `ready_for_outbound_test`
+only for local tests and must be selected explicitly, never as a live default.
+Keep carrier changes behind explicit actions in the provider's `routes.py`, not number sync
 or agent assignment. Use `db_client.telephony_setup` for locked selections and
 credential checkpoints.
 

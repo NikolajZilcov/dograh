@@ -21,7 +21,7 @@ import type {
     TelephonyConfigurationListItem,
 } from '@/client/types.gen';
 import { useModelSetup } from '@/components/onboarding/useModelSetup';
-import { isCallable, supportsOutbound } from '@/components/telephony/outbound';
+import { defaultOutbound, isCallable, supportsOutbound } from '@/components/telephony/outbound';
 import { Button } from "@/components/ui/button";
 import {
     Dialog,
@@ -121,13 +121,8 @@ export const PhoneCallDialog = ({
                     // is provisioned with a managed SIP configuration that has
                     // no carrier and no caller ID until the user sets one up,
                     // so "a configuration exists" is not "a call can be placed".
-                    const callable = configurations.filter(isCallable);
-                    const defaultConfig =
-                        callable.find((c) => c.is_default_outbound) ??
-                        callable[0] ??
-                        configurations.find((c) => c.is_default_outbound) ??
-                        configurations[0];
-                    setSelectedConfigId(String(defaultConfig.id));
+                    const defaultConfig = defaultOutbound(configurations);
+                    setSelectedConfigId(defaultConfig ? String(defaultConfig.id) : "");
                 }
             } catch (err) {
                 console.error("Failed to check telephony config:", err);
@@ -180,9 +175,11 @@ export const PhoneCallDialog = ({
         }
     }, [open]);
 
+    const selectedConfig = telephonyConfigs.find((config) => String(config.id) === selectedConfigId);
+
     // Fetch phone numbers whenever the selected telephony configuration changes.
     useEffect(() => {
-        if (!open || !selectedConfigId) {
+        if (!open || !selectedConfig || !isCallable(selectedConfig)) {
             setFromPhoneNumbers([]);
             setSelectedFromPhoneNumberId("");
             return;
@@ -198,7 +195,7 @@ export const PhoneCallDialog = ({
                 if (cancelled) return;
 
                 const all = response.data?.phone_numbers ?? [];
-                const active = all.filter((p) => p.is_active);
+                const active = all.filter((p) => p.is_active && (!selectedConfig.required_caller_id || p.id === selectedConfig.required_caller_id));
                 setFromPhoneNumbers(active);
                 const defaultPhone = active.find((p) => p.is_default_caller_id) ?? active[0];
                 setSelectedFromPhoneNumberId(defaultPhone ? String(defaultPhone.id) : "");
@@ -216,7 +213,7 @@ export const PhoneCallDialog = ({
         return () => {
             cancelled = true;
         };
-    }, [open, selectedConfigId]);
+    }, [open, selectedConfigId, selectedConfig]);
 
     const handlePhoneInputChange = (formattedValue: string) => {
         setPhoneNumber(formattedValue);
@@ -225,9 +222,6 @@ export const PhoneCallDialog = ({
         setCallSuccessMsg(null);
     };
 
-    const selectedConfig = telephonyConfigs.find(
-        (config) => String(config.id) === selectedConfigId,
-    );
     const selectedConfigBlocked =
         selectedConfig !== undefined && !isCallable(selectedConfig);
     // Nothing here can place a call: either the org has no configurations, or
@@ -326,7 +320,7 @@ export const PhoneCallDialog = ({
             if (cancelled) return;
             setApiProviderNames(
                 (response.data?.providers ?? [])
-                    .filter((provider) => provider.connectivity !== "sip" && supportsOutbound(provider))
+                    .filter((provider) => provider.connectivity !== "sip" && !provider.setup_actions && supportsOutbound(provider))
                     .map((provider) => provider.display_name),
             );
         })();
@@ -458,7 +452,7 @@ export const PhoneCallDialog = ({
                             {telephonyConfigs.map((config) => (
                                 <SelectItem key={config.id} value={String(config.id)}>
                                     {config.name} ({config.provider})
-                                    {config.is_default_outbound ? " - default" : ""}
+                                    {config.ready_for_outbound_test ? " - local test only" : config.is_default_outbound ? " - default" : ""}
                                     {!isCallable(config) ? " - setup incomplete" : ""}
                                 </SelectItem>
                             ))}
@@ -558,7 +552,7 @@ export const PhoneCallDialog = ({
                     {!callSuccessMsg ? (
                         <Button
                             onClick={handleStartCall}
-                            disabled={callLoading || checkingModelSetup || !phoneNumber || selectedConfigBlocked}
+                            disabled={callLoading || checkingModelSetup || !phoneNumber || !selectedConfig || selectedConfigBlocked}
                         >
                             {callLoading ? "Calling..." : "Start Call"}
                         </Button>

@@ -36,6 +36,7 @@ from .provisioning import (
     public_ip,
     route_snapshot,
 )
+from .setup import approval_key, eligible_number, loopback_port
 
 router = APIRouter(prefix="/didww/{config_id}", route_class=SecretSafeRoute)
 
@@ -51,11 +52,13 @@ class DidwwStatus(BaseModel):
     outbound_credentials: bool
     outbound_did: str | None
     verified_routes: list[str]
+    local_testing: bool
+    attested_number: str | None
 
 
 class DidwwAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["check", "inbound", "outbound", "preview", "confirm"]
+    action: Literal["check", "inbound", "outbound", "preview", "confirm", "approve"]
     number_id: int | None = None
     confirmation: str | None = None
 
@@ -63,7 +66,7 @@ class DidwwAction(BaseModel):
     def scope(self) -> SetupScope:
         if self.action in ("inbound", "check"):
             return "configuration"
-        if self.action == "outbound":
+        if self.action in ("outbound", "approve"):
             return "number"
         return "workflow"
 
@@ -88,6 +91,8 @@ def status(credentials):
     outbound = setup.get("outbound", {})
     receiver = public_ip(os.getenv("DOGRAH_DIDWW_RECEIVER_IP"))
     return DidwwStatus(
+        local_testing=bool(loopback_port()),
+        attested_number=setup.get("approval", {}).get("address"),
         has_key=bool(credentials.get("api_key")),
         access=setup.get("access", {}),
         receiver=receiver,
@@ -169,6 +174,8 @@ async def execute(selection: TelephonySetup, http, action: DidwwAction):
             "The original trunk has different IP or caller ID settings. Review it in DIDWW.",
         )
         await provision(client, kind, item, persist, discard)
+        if kind == OUT:
+            item["address"] = selection.number.address_normalized
     else:
         if direction == "confirm":
             check(
@@ -234,6 +241,28 @@ async def didww_setup_action(
             ) as selection,
             httpx.AsyncClient() as http,
         ):
+            if action.action == "approve":
+                credentials = deepcopy(selection.config.credentials)
+                numbers = await db_client.list_phone_numbers_for_config(config_id)
+                number = eligible_number(
+                    credentials, [n for n in numbers if n.is_active]
+                )
+                check(
+                    loopback_port()
+                    and number
+                    and number.id == selection.number.id
+                    and action.confirmation == number.address_normalized,
+                    "Choose the permitted caller ID and confirm local test approval.",
+                )
+                credentials["didww_setup"]["approval"] = {
+                    "user_id": user.id,
+                    "at": time.time(),
+                    "address": number.address_normalized,
+                    "number_id": number.id,
+                    "key": approval_key(credentials, number.address_normalized),
+                }
+                await selection.save_credentials(credentials)
+                return DidwwResult(status=status(credentials))
             return await execute(selection, http, action)
     except TelephonySetupConflict as exc:
         raise HTTPException(409, str(exc)) from None

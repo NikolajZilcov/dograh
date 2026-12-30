@@ -60,6 +60,7 @@ async def preprocess(credentials, existing=None):
         credentials.get(k) != old.get(k) for k in DidwwConfigurationRequest.model_fields
     ):
         state.pop("preview", None)
+        state.pop("approval", None)
     if key and not old.get("api_key"):
         try:
             async with asyncio.timeout(25), httpx.AsyncClient() as http:

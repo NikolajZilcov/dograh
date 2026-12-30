@@ -14,12 +14,12 @@ import (
 )
 
 type worker struct {
-	ctx      context.Context
-	dg       *diago.Diago
-	capacity int
-	timeout  time.Duration
-	routes   map[string]route
-	out      chan event
+	ctx                 context.Context
+	dg                  *diago.Diago
+	capacity            int
+	timeout, ring, idle time.Duration
+	routes              map[string]route
+	out                 chan event
 
 	mu       sync.Mutex
 	calls    map[string]*call
@@ -31,6 +31,8 @@ type call struct {
 	id, route, parent string
 	ctx               context.Context
 	stop              context.CancelFunc
+	status            int
+	watchdog          *time.Timer
 	decision          chan bool
 	send              chan message
 	audioSlots        chan struct{}
@@ -64,9 +66,16 @@ func (w *worker) emitAudio(c *call, pcm []byte) {
 // Ordinary calls cannot consume the extra slot. Only an established owner
 // on the same configuration may open a transfer leg.
 func (w *worker) reserve(id, route, parent string) *call {
+	if w.routes[route].ID == "" {
+		return nil
+	}
+	return w.reserveVerified(id, route, parent)
+}
+
+func (w *worker) reserveVerified(id, route, parent string) *call {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.stopping || w.ctx.Err() != nil || w.calls[id] != nil || w.routes[route].ID == "" {
+	if w.stopping || w.ctx.Err() != nil || w.calls[id] != nil {
 		return nil
 	}
 	regular := 0
@@ -99,6 +108,9 @@ func (w *worker) reserve(id, route, parent string) *call {
 func (w *worker) finish(c *call, reason string) {
 	c.stop()
 	w.mu.Lock()
+	if c.watchdog != nil {
+		c.watchdog.Stop()
+	}
 	delete(w.calls, c.id)
 	for _, child := range w.calls {
 		if child.parent == c.id {
@@ -106,8 +118,30 @@ func (w *worker) finish(c *call, reason string) {
 		}
 	}
 	w.mu.Unlock()
-	w.emit(event{Op: "ended", ID: c.id, Reason: reason})
+	w.emit(event{Op: "ended", ID: c.id, Reason: reason, Status: c.status})
 	w.active.Done()
+}
+
+// The absolute cutoff is computed before starting the database operation.
+// A delayed command must not grant a fresh lease.
+func (w *worker) arm(c *call, until int64) bool {
+	if until == 0 {
+		return true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	left := time.Until(time.UnixMilli(until))
+	if left <= 0 || left > 20*time.Second || w.calls[c.id] != c {
+		c.stop()
+		return false
+	}
+	if c.watchdog == nil {
+		c.watchdog = time.AfterFunc(left, c.stop)
+	} else if !c.watchdog.Reset(left) {
+		c.stop()
+		return false
+	}
+	return true
 }
 
 func (w *worker) command(m message) {
@@ -116,9 +150,22 @@ func (w *worker) command(m message) {
 			w.emit(event{Op: "ended", ID: m.ID, Reason: "invalid"})
 			return
 		}
-		c := w.reserve(m.ID, m.Route, m.Parent)
+		var c *call
+		if r := m.Credentials; r != nil {
+			if r.ID != m.Route || !token.MatchString(r.ID) || !number.MatchString(r.DID) || !token.MatchString(r.Login) || len(r.Password) < 1 || len(r.Password) > 256 || m.Until == 0 || m.Parent != "" {
+				w.emit(event{Op: "ended", ID: m.ID, Reason: "invalid"})
+				return
+			}
+			c = w.reserveVerified(m.ID, m.Route, "")
+		} else {
+			c = w.reserve(m.ID, m.Route, m.Parent)
+		}
 		if c == nil {
-			w.emit(event{Op: "ended", ID: m.ID, Reason: "busy"})
+			w.emit(event{Op: "ended", ID: m.ID, Reason: "capacity"})
+			return
+		}
+		if !w.arm(c, m.Until) {
+			w.finish(c, "expired")
 			return
 		}
 		go func() { w.finish(c, w.dial(c, m)) }()
@@ -128,6 +175,9 @@ func (w *worker) command(m message) {
 	c := w.calls[m.ID]
 	w.mu.Unlock()
 	if c == nil {
+		return
+	}
+	if !w.arm(c, m.Until) {
 		return
 	}
 	switch m.Op {
@@ -157,13 +207,16 @@ func (w *worker) command(m message) {
 }
 
 func (w *worker) incoming(d *diago.DialogServerSession, r route) {
-	c := w.reserve("in-"+rand.Text(), r.ID, "")
+	c := w.reserveVerified("in-"+rand.Text(), r.ID, "")
 	if c == nil {
 		d.Respond(486, "Busy Here", nil)
 		return
 	}
 	reason := "rejected"
 	defer func() { w.finish(c, reason) }()
+	if err := d.Ringing(); err != nil {
+		return
+	}
 	id := d.InviteRequest.CallID().Value()
 	w.emit(event{Op: "incoming", ID: c.id, Route: r.ID, Number: d.FromUser(), CallID: id})
 	select {
@@ -196,30 +249,125 @@ func (w *worker) incoming(d *diago.DialogServerSession, r route) {
 	reason = w.stream(c, d, m, id)
 }
 
+// Keep WaitAnswer reading INVITE finals independently of the CANCEL
+// transaction. sipgo's built-in cancellation terminates both on a 481.
+func cancelRequest(invite *sip.Request) *sip.Request {
+	req := sip.NewRequest(sip.CANCEL, invite.Recipient)
+	for _, h := range []sip.Header{invite.Via(), invite.From(), invite.To(), invite.CallID(), invite.CSeq()} {
+		req.AppendHeader(sip.HeaderClone(h))
+	}
+	req.CSeq().MethodName = sip.CANCEL
+	sip.CopyHeaders("Route", invite, req)
+	req.SetSource(invite.Source())
+	req.Laddr = invite.Laddr
+	return req
+}
+
 func (w *worker) dial(c *call, msg message) string {
 	r := w.routes[c.route]
+	if msg.Credentials != nil {
+		r = *msg.Credentials
+	}
+	if c.ctx.Err() != nil {
+		return "canceled"
+	}
 	target := sip.Uri{Scheme: "sip", User: msg.Number, Host: host, Port: msg.Port}
 	var opts diago.InviteClientOptions
 	opts.WithCaller("", r.DID, host)
 	// sipgo's generated To omits the explicit destination port.
 	opts.Headers = append(opts.Headers, &sip.ToHeader{Address: target})
-	ctx, cancel := context.WithTimeoutCause(context.Background(), w.timeout, sipgo.WaitAnswerForceCancelErr)
-	defer cancel()
-	ctx, abort := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(c.ctx, func() { abort(sipgo.WaitAnswerForceCancelErr) })
+	ctx, abort := context.WithCancelCause(context.Background())
+	defer abort(nil)
+	ring, stop := context.WithTimeout(c.ctx, w.ring)
 	defer stop()
-	d, m, err := w.dg.Invite(ctx, target, diago.InviteOptions{Transport: "udp", Headers: opts.Headers, Username: r.Login, Password: r.Password})
+	d, err := w.dg.NewDialog(target, diago.NewDialogOptions{Transport: "udp"})
+	if err != nil {
+		return "failed"
+	}
+	defer d.Close()
+	opts.Username, opts.Password = r.Login, r.Password
+	provisional := make(chan *sip.Request, 1)
+	opts.OnResponse = func(res *sip.Response) error {
+		if res.IsProvisional() {
+			select {
+			case provisional <- cancelRequest(d.InviteRequest):
+			default:
+			}
+		} else if !res.IsSuccess() {
+			// Digest authentication replaces the INVITE transaction. A
+			// previous 100 Trying no longer authorizes its CANCEL.
+			select {
+			case <-provisional:
+			default:
+			}
+			if ring.Err() != nil {
+				return &sipgo.ErrDialogResponse{Res: res}
+			}
+		}
+		return nil
+	}
+	finished := make(chan struct{})
+	unwatch := context.AfterFunc(ring, func() {
+		defer close(finished)
+		wait, done := context.WithTimeout(ctx, time.Second)
+		defer done()
+		select {
+		case req := <-provisional:
+			_, _ = d.UA.Client.Do(wait, req)
+			<-wait.Done()
+		case <-wait.Done():
+		}
+		abort(sipgo.WaitAnswerForceCancelErr)
+	})
+	m, err := d.Invite(ctx, opts)
+	abort(nil)
+	if !unwatch() {
+		<-finished
+	}
+	// CANCEL and a final 200 can cross. A successful response still needs
+	// an ACK and BYE, not another INVITE or a timeout retry.
+	if d.InviteResponse != nil && d.InviteResponse.IsSuccess() {
+		cleanup, done := context.WithTimeout(context.Background(), time.Second)
+		defer done()
+		if err != nil {
+			if d.DialogClientSession.Ack(cleanup) != nil || d.Bye(cleanup) != nil {
+				return "cleanup-failed"
+			}
+			if c.ctx.Err() != nil {
+				return "canceled"
+			}
+			return "failed"
+		}
+		if d.Ack(cleanup) != nil {
+			m.Close()
+			return "cleanup-failed"
+		}
+	}
 	if err != nil {
 		var reply *sipgo.ErrDialogResponse
-		if errors.As(err, &reply) && reply.Res.StatusCode == 486 {
+		if !errors.As(err, &reply) {
+			return "unconfirmed-timeout"
+		}
+		c.status = reply.Res.StatusCode
+		if c.ctx.Err() != nil {
+			return "canceled"
+		}
+		if c.status == 486 || c.status == 600 {
 			return "busy"
 		}
-		if ctx.Err() != nil {
+		if c.status == 487 && ring.Err() != nil {
 			return "timeout"
 		}
 		return "failed"
 	}
-	defer d.Close()
 	defer m.Close()
+	if ring.Err() != nil {
+		cleanup, done := context.WithTimeout(context.Background(), time.Second)
+		defer done()
+		if d.Hangup(cleanup) != nil {
+			return "cleanup-failed"
+		}
+		return "canceled"
+	}
 	return w.stream(c, d, m, d.InviteRequest.CallID().Value())
 }

@@ -82,6 +82,7 @@ from api.tasks.knowledge_base_processing import process_knowledge_base_document
 from api.tasks.managed_calls import RETRY_DELAYS, settle_managed_call
 from api.tasks.managed_rentals import sync_managed_rentals
 from api.tasks.run_integrations import run_integrations_post_workflow_run
+from api.tasks.sip_attempts import sweep_sip_attempts
 from api.tasks.text_chat_completion import finalize_completed_text_chat
 from api.tasks.text_chat_inactivity import (
     complete_inactive_text_chat_session,
@@ -211,6 +212,7 @@ class WorkerSettings:
         finalize_completed_text_chat,
     ]
     cron_jobs = [
+        cron(sweep_sip_attempts, second={5, 20, 35, 50}, timeout=30),
         cron(sync_managed_rentals, minute=set(range(0, 60, 5)), second=45, timeout=240),
         cron(sweep_builder_runs, minute=set(range(60)), second=45, run_at_startup=True),
         cron(sweep_builder_checkpoints, hour=3, minute=20),

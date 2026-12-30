@@ -306,7 +306,7 @@ def register_event_handlers(
         await maybe_trigger_initial_response()
 
     @transport.event_handler("on_client_disconnected")
-    async def on_client_disconnected(_transport, _participant):
+    async def on_client_disconnected(_transport, _participant, *, local_stop=False):
         call_disposed = engine.is_call_disposed()
 
         logger.info(
@@ -323,11 +323,12 @@ def register_event_handlers(
         # transfer still wants the ordinary hangup strategy to tear down our
         # own legs.
         gathered_context = await engine.get_gathered_context()
-        reason = (
-            EndTaskReason.CALL_TRANSFERRED.value
-            if gathered_context.get("external_pbx_transferred")
-            else EndTaskReason.USER_HANGUP.value
-        )
+        if gathered_context.get("external_pbx_transferred"):
+            reason = EndTaskReason.CALL_TRANSFERRED.value
+        elif local_stop:
+            reason = EndTaskReason.SYSTEM_CANCELLED.value
+        else:
+            reason = EndTaskReason.USER_HANGUP.value
 
         await engine.end_call_with_reason(reason, abort_immediately=True)
 
