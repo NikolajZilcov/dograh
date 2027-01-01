@@ -38,6 +38,7 @@ async def report(key=None):
     if row.end_reason in (
         "expired",
         "paused",
+        "unplaced",
         "deferred",
     ) and await db_client.defer_undialed_sip(row.id):
         from api.services.campaign.campaign_call_dispatcher import (
@@ -58,6 +59,7 @@ async def report(key=None):
             duration=str(max(0, int(duration))),
             extra={"SipResponseCode": row.sip_status, "sip_end_reason": row.end_reason},
         ),
+        local_loss=row.end_reason in UNCERTAIN,
         connected_interruption=bool(row.connected_at and row.end_reason in UNCERTAIN),
     )
     await db_client.reported_sip(row.id)

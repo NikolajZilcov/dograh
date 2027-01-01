@@ -441,7 +441,108 @@ async def test_answer_crossing_cancel_does_not_leave_a_live_dialog(helper):
         await connect(caller, callee)
 
 
-@pytest.mark.parametrize("final", ["crossing", "hangup", "missing", "early"])
+@pytest.mark.parametrize("inbound", [False, True])
+async def test_dialog_uses_listener_for_alternate_contact(helper, inbound):
+    import hashlib
+    import re
+
+    loop = asyncio.get_running_loop()
+    host = "127.0.0.1"
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as contact,
+    ):
+        for sock in (peer, contact):
+            sock.setblocking(False)
+            sock.bind((host, 0))
+        remote = f"{host}:{peer.getsockname()[1]}"
+        alternate = f"{host}:{contact.getsockname()[1]}"
+        sdp = (
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\n"
+            "t=0 0\r\nm=audio 4000 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\n"
+            "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-16\r\n"
+        )
+
+        async def receive(sock, prefix):
+            data, source = await loop.sock_recvfrom(sock, 8192)
+            assert source == listener
+            assert data.startswith(prefix)
+            return data.decode().split("\r\n")
+
+        def respond(sock, request, body=""):
+            headers = ["SIP/2.0 200 OK"]
+            for line in request:
+                if line.startswith(("Via:", "From:", "Call-ID:", "CSeq:", "To:")):
+                    if line.startswith("To:") and ";tag=" not in line:
+                        line += ";tag=peer"
+                    headers.append(line)
+            if body:
+                headers.extend(
+                    [
+                        f"Contact: <sip:1002@{alternate}>",
+                        "Content-Type: application/sdp",
+                    ]
+                )
+            headers.extend([f"Content-Length: {len(body)}", "", body])
+            sock.sendto("\r\n".join(headers).encode(), listener)
+
+        async with Worker(Settings((route("1001"),))) as worker, asyncio.timeout(5):
+            listener = (host, worker.port)
+            if inbound:
+                uri = f"sip:1001@{host}:{worker.port}"
+
+                def send(method, seq, to, auth="", body=""):
+                    peer.sendto(
+                        (
+                            f"{method} {uri} SIP/2.0\r\n"
+                            f"Via: SIP/2.0/UDP {remote};branch=z9hG4bK{uuid4().hex};rport\r\n"
+                            f"From: <sip:1002@{remote}>;tag=peer\r\n{to}\r\n"
+                            f"Call-ID: inbound\r\nCSeq: {seq} {method}\r\n"
+                            f"Contact: <sip:1002@{alternate}>\r\n{auth}"
+                            f"Content-Type: application/sdp\r\nContent-Length: {len(body)}\r\n\r\n{body}"
+                        ).encode(),
+                        listener,
+                    )
+
+                def digest(value):
+                    return hashlib.md5(
+                        value.encode(), usedforsecurity=False
+                    ).hexdigest()
+
+                to = f"To: <{uri}>"
+                send("INVITE", 1, to, body=sdp)
+                challenge = await receive(peer, b"SIP/2.0 401")
+                nonce = re.search(r'nonce="([^"]+)"', "\n".join(challenge))[1]
+                response = digest(
+                    f"{digest('login:dograh:test')}:{nonce}:00000001:abc:auth:{digest('INVITE:' + uri)}"
+                )
+                auth = (
+                    f'Authorization: Digest username="login", realm="dograh", nonce="{nonce}", '
+                    f'uri="{uri}", algorithm=MD5, cnonce="abc", qop=auth, nc=00000001, response="{response}"\r\n'
+                )
+                send("INVITE", 2, to, auth, sdp)
+                call = await worker.incoming()
+                await receive(peer, b"SIP/2.0 180")
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(call.accept())
+                    answer = await receive(peer, b"SIP/2.0 200")
+                    send(
+                        "ACK",
+                        2,
+                        next(line for line in answer if line.startswith("To:")),
+                    )
+            else:
+                call = await worker.start_dial("a", "1002", peer.getsockname()[1])
+                respond(peer, await receive(peer, b"INVITE "), sdp)
+                await receive(contact, b"ACK ")
+                await call.connected()
+            await call.hangup()
+            respond(contact, await receive(contact, b"BYE "))
+            await call.ended.wait()
+            assert call.reason == "hangup"
+
+
+@pytest.mark.parametrize("final", ["crossing", "hangup", "missing", "early", "bad-sdp"])
 async def test_raw_cancel_requires_invite_final(helper, final):
     loop = asyncio.get_running_loop()
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer:
@@ -454,7 +555,7 @@ async def test_raw_cancel_requires_invite_final(helper, final):
             assert data.startswith(method + b" ")
             return data.decode().split("\r\n"), addr
 
-        def respond(request, code):
+        def respond(request, code, body=""):
             lines, addr = request
             headers = [f"SIP/2.0 {code}"]
             for line in lines:
@@ -463,13 +564,24 @@ async def test_raw_cancel_requires_invite_final(helper, final):
                         line += ";tag=peer"
                     headers.append(line)
             headers.append(f"Contact: <sip:1002@127.0.0.1:{port}>")
-            headers.extend(["Content-Length: 0", "", ""])
+            headers.extend([f"Content-Length: {len(body)}", "", body])
             peer.sendto("\r\n".join(headers).encode(), addr)
 
         settings = Settings((route("1001"),), ring_ms=350)
         async with Worker(settings) as caller, asyncio.timeout(4):
             call = await caller.start_dial("a", "1002", port)
             invite = await receive(b"INVITE")
+            if final == "bad-sdp":
+                respond(
+                    invite, "200 OK", "c=IN IP4 192.0.2.1\r\nm=audio 4000 RTP/AVP 0\r\n"
+                )
+                await receive(b"ACK")
+                respond(await receive(b"BYE"), "200 OK")
+                await call.ended.wait()
+                assert call.reason == "failed"
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(loop.sock_recvfrom(peer, 8192), 0.1)
+                return
             if final == "early":
                 await call.hangup()
             else:

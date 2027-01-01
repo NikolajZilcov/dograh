@@ -39,7 +39,7 @@ func (w *worker) stream(c *call, d dialog, m *diago.DialogMedia, id string) (rea
 	}()
 	ms := m.MediaSession()
 	codec, ok := media.CodecAudioFromList(ms.CommonCodecs())
-	if !ok || ms.Laddr.IP.String() != host || ms.Raddr.IP.String() != host || ms.Raddr.Port < 1 || ms.Raddr.Port >= 65535 {
+	if !ok || ms.Laddr.IP.String() != w.network.Bind || !contains(w.network.MediaSources, ms.Raddr.IP.String()) || ms.Raddr.Port < 1 || ms.Raddr.Port >= 65535 {
 		return "invalid-media"
 	}
 	reader, err := m.AudioReaderDTMF()

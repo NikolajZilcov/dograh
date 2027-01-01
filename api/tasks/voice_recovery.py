@@ -24,7 +24,8 @@ async def _recover(run_id: int, organization_id: int, deadline: datetime) -> boo
     if await rate_limiter.has_workflow_slot(run_id):
         return False
 
-    terminated = (run.logs or {}).get("provider_terminated") is True
+    local_loss = (run.logs or {}).get("sip_local_loss") is True
+    terminated = local_loss or (run.logs or {}).get("provider_terminated") is True
     if run.campaign_id and not terminated:
         return False
     context = run.gathered_context or {}
@@ -83,7 +84,11 @@ async def _recover(run_id: int, organization_id: int, deadline: datetime) -> boo
             and run.state == WorkflowRunState.INITIALIZED.value
         ):
             provider_status = status
-        if run.campaign_id and status in RETRYABLE_NOT_CONNECTED_STATUSES:
+        if (
+            not local_loss
+            and run.campaign_id
+            and status in RETRYABLE_NOT_CONNECTED_STATUSES
+        ):
             # Only read eligibility here. The terminal write must still
             # win its claim before any retry becomes visible.
             campaign_retry = await plan_campaign_retry(

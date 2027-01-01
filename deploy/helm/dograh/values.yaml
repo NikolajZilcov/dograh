@@ -1,3 +1,22 @@
+# Host-network pods require host firewall rules for the configured UDP ranges.
+# One endpoint per node. Set bind only to override status.hostIP.
+sip:
+  enabled: false
+  mode: isolated
+  endpoints: []
+  peer: ""
+  peerPort: 5060
+  signalSources: []
+  mediaSources: []
+  receiverReady: false
+  outboundReady: false
+  capacity: 2
+  rtpStart: 20000
+  rtpEnd: 20019
+  drainSeconds: 1200
+  terminationGracePeriodSeconds: 1275
+  resources: {}
+
 # Dograh Helm chart — default values.
 #
 # Conventions:

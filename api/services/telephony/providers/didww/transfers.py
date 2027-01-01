@@ -15,7 +15,7 @@ from api.services.sip_runtime.worker import Route
 from api.services.workflow.share_links import cap_call_seconds
 
 from .outcomes import UNCERTAIN
-from .setup import approved_address, loopback_port, sip_pair, transfer_policy
+from .setup import approved_address, calling_enabled, sip_pair, transfer_policy
 
 current_session = ContextVar("didww_transfer_session", default=None)
 
@@ -26,7 +26,7 @@ def authorize(
     policy = transfer_policy(credentials)
     caller = approved_address(credentials, numbers)
     if (
-        not loopback_port()
+        not calling_enabled()
         or not caller
         or not policy
         or not policy.allows(destination)

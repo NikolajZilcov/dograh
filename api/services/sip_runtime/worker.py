@@ -31,6 +31,7 @@ class Settings:
     ring_ms: int = 0
     idle_ms: int = 0
     ack_ms: int = 0
+    network: dict | None = None
 
 
 class Call:
@@ -182,6 +183,7 @@ class Worker:
                     "RingMS": self.settings.ring_ms,
                     "IdleMS": self.settings.idle_ms,
                     "AckMS": self.settings.ack_ms,
+                    "Network": self.settings.network,
                 }
             )
             async with asyncio.timeout(5):
@@ -241,13 +243,16 @@ class Worker:
         return await call.connected()
 
     async def refresh(self, routes):
-        key = uuid4().hex
+        if not await self.request("routes", Routes=[asdict(r) for r in routes]):
+            raise ValueError("Invalid SIP routes")
+
+    async def request(self, op, key=None, **data):
+        key = key or uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._updates[key] = future
         try:
-            await self.send("routes", key, Routes=[asdict(r) for r in routes])
-            if not await asyncio.wait_for(future, 2):
-                raise ValueError("Invalid SIP routes")
+            await self.send(op, key, **data)
+            return await asyncio.wait_for(future, 2)
         finally:
             del self._updates[key]
 
@@ -262,12 +267,13 @@ class Worker:
         until=0,
         ring_ms=0,
         max_seconds=0,
+        reservation=None,
     ):
         if parent is not None and parent.worker is not self:
             raise ValueError("Transfer belongs to a different worker")
         if len(self._calls) >= self.settings.capacity + 1:
             raise ConnectionError("busy")
-        call = Call(self, "out-" + uuid4().hex, route, number)
+        call = Call(self, reservation or "out-" + uuid4().hex, route, number)
         self._calls[call.id] = call
         try:
             await self.send(

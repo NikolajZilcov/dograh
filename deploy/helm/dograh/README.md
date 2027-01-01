@@ -28,6 +28,23 @@ helm install dograh . \
 See `examples/values-single-node.yaml`, `examples/values-managed.yaml`,
 and `examples/values-aws.yaml` for topology-specific overrides.
 
+### Optional SIP workers
+
+`sip.enabled=true` adds a host-network DaemonSet with one SIP worker per node in
+`sip.endpoints`. It is off by default and has not been tested with a live carrier.
+Use `examples/values-sip-isolated.yaml` only with private synthetic peers:
+isolated mode enables both call directions regardless of the public flags.
+Restrict SIP and RTP/RTCP UDP ports with the host firewall before starting the
+workers. Do not rely on NetworkPolicy for these pods.
+
+In `sip.mode: public`, keep `sip.receiverReady` and `sip.outboundReady` false
+until guided carrier checks. Verify each node's advertised addresses, egress,
+port-preserving routing and carrier restrictions first. Worker readiness alone
+does not verify these. Drain an endpoint before maintenance with
+`python -m api.services.sip_runtime drain <id>` inside a worker pod, wait for
+active calls to finish, then use `resume <id>` after maintenance. The drain
+flag survives pod restarts; calls do not move between nodes.
+
 ### Upgrading S3 storage settings
 
 Set `storage.mode` to `s3` to switch from bundled MinIO to AWS S3. Replace

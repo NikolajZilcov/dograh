@@ -17,6 +17,22 @@ from api.services.telephony.base import (
 )
 
 
+class PlacementCancelled(asyncio.CancelledError):
+    """Cancellation after the provider proved no submission took place."""
+
+
+async def _cancel_unsubmitted(run_id: int) -> None:
+    from api.services.call_concurrency import call_concurrency
+    from api.services.workflow_run_failure import mark_workflow_run_failed
+
+    try:
+        await mark_workflow_run_failed(
+            run_id, "Call cancelled before submission", only_if_unfinished=True
+        )
+    finally:
+        await call_concurrency.release_workflow_run_slot(run_id)
+
+
 @dataclass(frozen=True)
 class OutboundAttempt:
     """One placement, including any idempotent retries made by the provider.
@@ -75,6 +91,12 @@ class OutboundAttempt:
                 organization_id=organization_id,
                 **kwargs,
             )
+        except PlacementCancelled:
+            try:
+                await asyncio.shield(_cancel_unsubmitted(workflow_run_id))
+            except Exception:  # noqa: BLE001 - preserve cancellation
+                logger.exception("Could not clean up cancelled run {}", workflow_run_id)
+            raise
         except (CallInitiationUncertainError, asyncio.CancelledError) as exc:
             now = datetime.now(UTC)
             # A bookkeeping error cannot turn a potentially live call into a

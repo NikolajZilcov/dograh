@@ -2470,8 +2470,16 @@ export type DidwwAction = {
     /**
      * Action
      */
-    action: 'check' | 'inbound' | 'outbound' | 'preview' | 'confirm' | 'approve' | 'transfer_policy';
+    action: 'check' | 'sync_egress' | 'inbound' | 'outbound' | 'preview' | 'confirm' | 'approve' | 'transfer_policy';
     transfer_policy?: DidwwTransferPolicy | null;
+    /**
+     * Endpoint
+     */
+    endpoint?: string | null;
+    /**
+     * Egress
+     */
+    egress?: Array<string> | null;
     /**
      * Number Id
      */
@@ -2537,6 +2545,10 @@ export type DidwwPreview = {
      */
     ip: string;
     /**
+     * Port
+     */
+    port: number;
+    /**
      * Confirmation
      */
     confirmation: string;
@@ -2554,6 +2566,34 @@ export type DidwwResult = {
  * DidwwStatus
  */
 export type DidwwStatus = {
+    /**
+     * Endpoints
+     */
+    endpoints: {
+        [key: string]: string;
+    };
+    /**
+     * Trunks
+     */
+    trunks: {
+        [key: string]: string;
+    };
+    /**
+     * Egress
+     */
+    egress: Array<string>;
+    /**
+     * Previous Egress
+     */
+    previous_egress: Array<string>;
+    /**
+     * Pending Egress
+     */
+    pending_egress?: Array<string> | null;
+    /**
+     * Public Outbound
+     */
+    public_outbound: boolean;
     /**
      * Has Key
      */

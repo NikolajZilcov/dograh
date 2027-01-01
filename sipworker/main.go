@@ -1,4 +1,4 @@
-// dograh-sip is a supervised, loopback-only SIP endpoint. Its only control
+// dograh-sip is a supervised SIP endpoint. Its only control
 // interface is inherited stdin/stdout, one JSON object per line.
 package main
 
@@ -11,7 +11,10 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/emiago/diago"
@@ -21,6 +24,7 @@ import (
 )
 
 type settings struct {
+	Network               *network
 	Port                  int
 	Codec                 string
 	Capacity              int
@@ -83,7 +87,11 @@ func configure(cfg settings, addr string) (*gate, map[string]route, media.Codec,
 	if cfg.Capacity < 1 || cfg.Capacity > 32 || cfg.TimeoutMS < 300 || cfg.TimeoutMS > 60000 || len(cfg.Routes) > 64 {
 		return nil, nil, codec, invalid
 	}
-	g := &gate{timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, proxy: cfg.Proxy, routes: map[string][]route{}, issued: map[string]challenge{}}
+	network, err := cfg.networking()
+	if err != nil {
+		return nil, nil, codec, err
+	}
+	g := &gate{network: network, timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, proxy: cfg.Proxy, routes: map[string][]route{}, issued: map[string]challenge{}}
 	byID := map[string]route{}
 	if cfg.AckMS > 0 {
 		g.timeout = time.Duration(cfg.AckMS) * time.Millisecond
@@ -95,6 +103,9 @@ func configure(cfg settings, addr string) (*gate, map[string]route, media.Codec,
 			return nil, nil, codec, invalid
 		}
 		g.routes[target] = append(g.routes[target], r)
+		if strings.HasSuffix(target, ":5060") {
+			g.routes[strings.TrimSuffix(target, ":5060")] = g.routes[target]
+		}
 		byID[r.ID] = r
 	}
 	return g, byID, codec, nil
@@ -117,19 +128,39 @@ func (w *worker) writeEvents(dst io.Writer) error {
 	}
 }
 
+// sipgo's in-dialog request builders can bypass WithClientConnectionAddr.
+// Pin the socket without replacing the remote Contact with the INVITE peer.
+type boundRequester struct {
+	ua    *sipgo.UserAgent
+	local sip.Addr
+}
+
+func (b boundRequester) Request(ctx context.Context, req *sip.Request) (sip.ClientTransaction, error) {
+	b.local.Copy(&req.Laddr)
+	if req.IsAck() {
+		return nil, b.ua.TransportLayer().WriteMsg(req)
+	}
+	return b.ua.TransactionLayer().Request(ctx, req)
+}
+
 func run() error {
 	scan := bufio.NewScanner(os.Stdin)
 	var cfg settings
 	if !scan.Scan() || json.Unmarshal(scan.Bytes(), &cfg) != nil || cfg.Port < 0 || cfg.Port > 65535 {
 		return errors.New("configuration required")
 	}
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(host), Port: cfg.Port})
+	n, err := cfg.networking()
+	if err != nil {
+		return err
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(n.Bind), Port: cfg.Port})
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 	addr := conn.LocalAddr().(*net.UDPAddr)
-	g, routes, codec, err := configure(cfg, addr.String())
+	advertised := (&net.UDPAddr{IP: net.ParseIP(n.Address), Port: addr.Port}).String()
+	g, routes, codec, err := configure(cfg, advertised)
 	if err != nil {
 		return err
 	}
@@ -142,14 +173,19 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	dg := diago.NewDiago(ua, diago.WithServer(srv),
-		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: host, BindPort: addr.Port}),
+	client, err := sipgo.NewClient(ua, sipgo.WithClientNAT(), sipgo.WithClientAddr(advertised))
+	if err != nil {
+		return err
+	}
+	client.TxRequester = boundRequester{ua, sip.Addr{IP: addr.IP, Port: addr.Port}}
+	dg := diago.NewDiago(ua, diago.WithServer(srv), diago.WithClient(client),
+		diago.WithTransport(diago.Transport{Transport: "udp", BindHost: n.Bind, BindPort: addr.Port, ExternalHost: n.Address, ExternalPort: addr.Port}),
 		diago.WithMediaConfig(diago.MediaConfig{Codecs: []media.Codec{codec, media.CodecTelephoneEvent8000}}),
 		diago.WithServerRequestMiddleware(g.wrap))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	w := &worker{ctx: ctx, dg: dg, capacity: cfg.Capacity, timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond,
+	w := &worker{network: n, codec: codec, ctx: ctx, dg: dg, capacity: cfg.Capacity, timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond,
 		calls: map[string]*call{}, routes: routes, out: make(chan event, 256+(cfg.Capacity+1)*audioWindow)}
 	w.ring, w.idle = w.timeout, w.timeout
 	if cfg.RingMS > 0 {
@@ -188,7 +224,7 @@ func run() error {
 			}
 			if msg.Op == "routes" {
 				cfg.Routes = msg.Routes
-				next, _, _, err := configure(cfg, addr.String())
+				next, _, _, err := configure(cfg, advertised)
 				if err != nil {
 					w.emit(event{Op: "invalid", ID: msg.ID})
 					continue
@@ -218,6 +254,8 @@ func run() error {
 }
 
 func main() {
+	// Python owns group shutdown. EOF still stops an orphaned helper.
+	signal.Ignore(syscall.SIGTERM, os.Interrupt)
 	// The library logs entire SIP datagrams on parse failure, including credentials.
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if run() != nil {

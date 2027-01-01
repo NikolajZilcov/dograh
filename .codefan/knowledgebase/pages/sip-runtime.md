@@ -1,16 +1,17 @@
 ---
 title: SIP runtime worker
-summary: Opt-in, loopback-only Go SIP helper supervised by Python, covering admission, stdio IPC, backpressure, keypad pacing, Pipecat attachment and known limits.
+summary: Opt-in Go SIP helper supervised by Python, covering admission, stdio IPC, backpressure, keypad pacing, Pipecat attachment and known limits.
 category: telephony
 ---
 
 # SIP runtime worker
 
-Groundwork for direct SIP trunk calling without a PBX. It is off by default and
-**cannot reach a carrier**: signaling and media are restricted to `127.0.0.1`,
-and the entry point starts with no routes unless `DOGRAH_DIDWW_LOOPBACK_PORT`
-names a local test peer. It then runs the DIDWW call manager described in
-[[didww-calls]]. Building and packaging: [[sip-helper-build]].
+Direct SIP trunk calling without a PBX. It is off by default. Without network
+settings, signaling and media stay on `127.0.0.1`; isolated and public modes are in
+[[sip-deployment]]. **It has not been used with a carrier.** When a peer port is
+configured, the entry point runs the DIDWW call manager described in
+[[didww-calls]]; otherwise it starts with no routes. Building and packaging:
+[[sip-helper-build]].
 
 This is unrelated to the "Dograh Managed SIP" product documented in
 `docs/integrations/telephony/dograh-sip.mdx`, which uses Cloudonix. The helper
@@ -27,7 +28,7 @@ binary merely has a similar name, `dograh-sip`.
 
 The package sits outside `api/services/telephony` because importing that package
 registers every provider. The entry point loads the voice runtime and DIDWW
-manager only when the loopback peer port is set.
+manager only when a peer port is set.
 
 The Go helper exists because Pipecat's native SIP binding (baresip) does not
 expose enough evidence of the called destination: a changed Request-URI host or
@@ -43,17 +44,19 @@ for that call only. Nothing goes through arguments or the environment, and stder
 is discarded.
 
 - Commands: `dial`, `accept`, `reject`, `hangup`, `detach`, `audio`, `digit`,
-  `routes`, `alive`, `stop`.
+  `routes`, `alive`, `hold`, `release`, `drain`, `resume`, `stop`.
 - `dial` can shorten ringing with `RingMS` (at most 45 s) and cap time after
   answer with `MaxSeconds` (at most 900). The helper enforces both.
 - Events: `ready`, `incoming`, `connected`, `audio`, `digit`, `digit-sent`,
   `updated`, `invalid`, `ended` (with the SIP status when known).
-- `routes` replaces all inbound routes at once; the helper answers `updated` or
+- `routes` replaces all inbound routes at once. `hold` reserves an ordinary slot for
+  5 s and a `dial` with the same ID uses it; `release` gives it back. `drain` refuses
+  new ordinary calls until `resume`. The helper answers these with `updated` or
   `invalid`.
 - `Until` on `dial`, `accept` and `alive` sets an absolute watchdog cutoff, at most
   20 s ahead. The helper ends the call if it is not renewed.
 - Audio is 320 bytes per message: 20 ms of mono 8 kHz int16 PCM.
-- Closing stdin stops the helper. It drains for up to 2 s; Python kills it after 3 s.
+- The helper ignores SIGTERM and SIGINT. Closing stdin stops it. It drains for up to 2 s; Python kills it after 3 s.
 - If the helper dies, readiness clears and every call ends as `disconnected`.
 
 ## Admission
@@ -61,10 +64,13 @@ is discarded.
 `sipworker/admission.go` checks the original datagram before sipgo creates a
 transaction:
 
+- The source must be in the allowed signal ranges, as must `Via` on requests and
+  any `Contact`. Replies must carry the helper's own advertised `Via`.
 - The Request-URI must match a configured route exactly, with one identical `To`.
   Redirect and routing headers such as `Diversion` and `Route` are refused.
   Datagrams that fail are dropped without a SIP response.
-- SDP must describe one audio stream on loopback.
+- Request SDP must describe one audio stream in the allowed media ranges. SDP in an
+  answer is checked by the dialer instead, which sends ACK and BYE if it is unusable.
 - The caller number comes from `From` and is separate from the trunk login. It is
   caller-asserted, not proof of identity.
 
@@ -74,6 +80,14 @@ and are bound to the URI and Call-ID. Routes may share a login or number, but th
 credentials must match exactly one route for the dialed number. Only canonical
 MD5 `qop=auth` is accepted. Python must then call `accept()` before
 the call is answered.
+
+## Sockets
+
+`sipworker/sockets.go` opens an even RTP port and the next odd port for RTCP from a
+fixed range, 20000–20999 on loopback. After negotiation each socket accepts packets
+only from the negotiated address and port. Requests within a call, such as ACK and
+BYE, always leave from the listening SIP port (`boundRequester` in `main.go`), even
+if the peer's Contact uses another port.
 
 ## Capacity
 

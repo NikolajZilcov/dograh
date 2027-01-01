@@ -86,7 +86,7 @@ def payload(kind, item):
             "type": "sip_configurations",
             "attributes": {
                 "host": item["ip"],
-                "port": 5060,
+                "port": item.get("port", 5060),
                 "transport_protocol_id": 1,
                 "username": "+{DID}",
                 "enabled_sip_registration": False,
@@ -98,7 +98,7 @@ def payload(kind, item):
             },
         }
     else:
-        ips = [item["ip"] + "/32"]
+        ips = [ip + "/32" for ip in item.get("egress", [item["ip"]])]
         attrs.update(
             authentication_method={
                 "type": "credentials_and_ip",
@@ -139,7 +139,7 @@ def validate_trunk(row, kind, item):
     )
 
 
-async def reconcile(client: Client, kind, item):
+async def reconcile(client: Client, kind, item, *, pending=None):
     identifier = item.get("id")
     params = {"include": "dids"} if kind == OUT else {}
     row = await client.get(kind, identifier, **params) if identifier else None
@@ -154,11 +154,60 @@ async def reconcile(client: Client, kind, item):
     )
     if not row:
         row = await client.get(kind, found[0]["id"], **params)
-    validate_trunk(row, kind, item)
+    try:
+        validate_trunk(row, kind, item)
+    except DidwwError:
+        if not pending:
+            raise
+        validate_trunk(row, kind, pending)
     return row
 
 
-CREATE_REJECTIONS = (400, 401, 403, 404, 409, 422, 429)
+REJECTIONS = (400, 401, 403, 404, 409, 422, 429)
+
+
+async def sync_egress(client, setup, addresses, persist):
+    item = setup["outbound"]
+    pending = item.pop("pending_egress", None)
+    alternative = dict(item, ip=pending[0], egress=pending) if pending else None
+    actual = await reconcile(client, OUT, item, pending=alternative)
+    if alternative:
+        # A previous PATCH may have committed even if the operator has
+        # since changed or reverted the requested addresses.
+        try:
+            validate_trunk(actual, OUT, item)
+        except DidwwError:
+            setup["outbound"] = item = alternative
+        await persist()
+
+    if item.get("egress", [item["ip"]]) == addresses:
+        return
+    await client.token("full")
+    target = dict(item, ip=addresses[0], egress=addresses)
+    item["pending_egress"] = addresses
+    setup.pop("approval", None)
+    setup.pop("transfer_policy", None)
+    await persist()
+    attrs = payload(OUT, target)["attributes"]
+    patch = {
+        "type": OUT,
+        "id": item["id"],
+        "attributes": {
+            k: attrs[k] for k in ("authentication_method", "allowed_rtp_ips")
+        },
+    }
+    try:
+        await client.request("PATCH", OUT + "/" + item["id"], data=patch)
+    except DidwwError as exc:
+        if isinstance(exc, RequestNotSent) or exc.status in REJECTIONS:
+            del item["pending_egress"]
+            await persist()
+            raise
+        # On an uncertain response only verified readback can commit.
+    await reconcile(client, OUT, target)
+    setup["outbound"] = target
+
+
 UNCERTAIN_CREATE = (
     "Creation is uncertain. Check the trunk in DIDWW. Retrying only looks for "
     "the original trunk; it will not create another. If missing, contact DIDWW "
@@ -186,7 +235,7 @@ async def provision(client, kind, item, persist, discard):
         except DidwwError as exc:
             # Not found and conflict reject this first POST, unlike a missing
             # readback after an earlier, possibly successful create.
-            if isinstance(exc, RequestNotSent) or exc.status in CREATE_REJECTIONS:
+            if isinstance(exc, RequestNotSent) or exc.status in REJECTIONS:
                 await discard(item)
                 raise
             raise DidwwError(UNCERTAIN_CREATE, exc.status) from None
@@ -214,7 +263,7 @@ def remember_credentials(row, item):
         item.setdefault("password", auth["password"])
 
 
-async def route_snapshot(client, config, number, item, ip):
+async def route_snapshot(client, config, number, item, ip, receivers=()):
     check(
         ip and item.get("verified") and item["ip"] == ip,
         "Prepare and verify the inbound trunk for the public receiver first.",
@@ -230,11 +279,18 @@ async def route_snapshot(client, config, number, item, ip):
     if previous and previous != item["id"]:
         old = await client.get(IN, previous)
         attrs = old["attributes"]
-        check(
-            "external_reference_id" in attrs
-            and not str(attrs["external_reference_id"]).startswith("dograh-"),
-            "Cannot replace another Dograh configuration’s route. Review it in DIDWW.",
+        owned = next(
+            (r for r in receivers if r.get("verified") and r.get("id") == previous),
+            None,
         )
+        if owned:
+            await reconcile(client, IN, owned)
+        else:
+            check(
+                "external_reference_id" in attrs
+                and not str(attrs["external_reference_id"]).startswith("dograh-"),
+                "Cannot replace another Dograh configuration’s route. Review it in DIDWW.",
+            )
     return {
         "organization": config.organization_id,
         "configuration": config.id,
@@ -245,6 +301,7 @@ async def route_snapshot(client, config, number, item, ip):
         "previous": previous,
         "target": item["id"],
         "ip": ip,
+        "port": item.get("port", 5060),
     }
 
 

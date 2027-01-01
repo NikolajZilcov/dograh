@@ -10,11 +10,16 @@ import (
 	"time"
 
 	"github.com/emiago/diago"
+	"github.com/emiago/diago/media"
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
 )
 
 type worker struct {
+	network             *network
+	codec               media.Codec
+	holds               map[string]time.Time
+	draining            bool
 	ctx                 context.Context
 	dg                  *diago.Diago
 	capacity            int
@@ -81,7 +86,9 @@ func (w *worker) reserveVerified(id, route, parent string, explicit bool) *call 
 	if w.stopping || w.ctx.Err() != nil || w.calls[id] != nil {
 		return nil
 	}
-	regular := 0
+	held := w.holds[id].After(time.Now())
+	delete(w.holds, id)
+	regular := w.heldSlots()
 	for _, c := range w.calls {
 		if c.parent == "" {
 			regular++
@@ -94,7 +101,7 @@ func (w *worker) reserveVerified(id, route, parent string, explicit bool) *call 
 		if p == nil || (!explicit && p.route != route) || p.parent != "" || !p.connected || p.ctx.Err() != nil {
 			return nil
 		}
-	} else if regular >= w.capacity {
+	} else if regular >= w.capacity || (w.draining && !held) {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(w.ctx)
@@ -147,7 +154,53 @@ func (w *worker) arm(c *call, until int64) bool {
 	return true
 }
 
+// Count only short-lived reservations while holding w.mu.
+func (w *worker) heldSlots() int {
+	now := time.Now()
+	for id, deadline := range w.holds {
+		if !deadline.After(now) {
+			delete(w.holds, id)
+		}
+	}
+	return len(w.holds)
+}
+
+func (w *worker) placement(m message) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch m.Op {
+	case "release":
+		delete(w.holds, m.ID)
+	case "drain", "resume":
+		w.draining = m.Op == "drain"
+	case "hold":
+		used := w.heldSlots()
+		for _, c := range w.calls {
+			if c.parent == "" {
+				used++
+			}
+		}
+		if w.draining || w.stopping || used >= w.capacity {
+			return false
+		}
+		if w.holds == nil {
+			w.holds = make(map[string]time.Time)
+		}
+		w.holds[m.ID] = time.Now().Add(5 * time.Second)
+	}
+	return true
+}
+
 func (w *worker) command(m message) {
+	switch m.Op {
+	case "hold", "release", "drain", "resume":
+		op := "updated"
+		if !w.placement(m) {
+			op = "invalid"
+		}
+		w.emit(event{Op: op, ID: m.ID})
+		return
+	}
 	if m.Op == "dial" {
 		if !token.MatchString(m.ID) || !strings.HasPrefix(m.ID, "out-") || !number.MatchString(m.Number) || m.Port < 1 || m.Port > 65535 || m.RingMS < 0 || m.RingMS > 45000 || m.MaxSeconds < 0 || m.MaxSeconds > 900 {
 			w.emit(event{Op: "ended", ID: m.ID, Reason: "invalid"})
@@ -243,11 +296,19 @@ func (w *worker) incoming(d *diago.DialogServerSession, r route) {
 		d.Respond(488, "Not Acceptable Here", nil)
 		return
 	}
-	m, err := d.Answer(diago.AnswerOptions{})
-	if m != nil {
-		defer m.Close()
-	}
+	s, err := w.listenMedia()
 	if err != nil {
+		d.Respond(503, "Unavailable", nil)
+		return
+	}
+	m, err := s.negotiate(d.InviteRequest.Body(), false)
+	if err != nil {
+		s.Close()
+		d.Respond(488, "Not Acceptable Here", nil)
+		return
+	}
+	defer m.Close()
+	if err := d.RespondSDP(s.LocalSDP(true)); err != nil {
 		reason = "failed"
 		return
 	}
@@ -276,9 +337,9 @@ func (w *worker) dial(c *call, msg message) string {
 	if c.ctx.Err() != nil {
 		return "canceled"
 	}
-	target := sip.Uri{Scheme: "sip", User: msg.Number, Host: host, Port: msg.Port}
+	target := sip.Uri{Scheme: "sip", User: msg.Number, Host: w.network.Peer, Port: msg.Port}
 	var opts diago.InviteClientOptions
-	opts.WithCaller("", r.DID, host)
+	opts.WithCaller("", r.DID, w.network.Address)
 	// sipgo's generated To omits the explicit destination port.
 	opts.Headers = append(opts.Headers, &sip.ToHeader{Address: target})
 	ctx, abort := context.WithCancelCause(context.Background())
@@ -328,7 +389,37 @@ func (w *worker) dial(c *call, msg message) string {
 		}
 		abort(sipgo.WaitAnswerForceCancelErr)
 	})
-	m, err := d.Invite(ctx, opts)
+	s, err := w.listenMedia()
+	if err != nil {
+		return "capacity"
+	}
+	var m *diago.DialogMedia
+	defer func() {
+		if m == nil {
+			s.Close()
+		} else {
+			m.Close()
+		}
+	}()
+	// Own negotiation here: Diago.Invite allocates unfiltered sockets and
+	// independently sends ACK/BYE on some (but not all) SDP errors.
+	req := d.InviteRequest
+	for _, header := range opts.Headers {
+		req.AppendHeader(header)
+	}
+	req.AppendHeader(&d.UA.ContactHDR)
+	req.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	req.SetBody(s.LocalSDP(false))
+	req.From().Params.Add("tag", sip.GenerateTagN(16))
+	err = d.DialogClientSession.Invite(ctx)
+	if err == nil {
+		err = d.DialogClientSession.WaitAnswer(ctx, sipgo.AnswerOptions{
+			OnResponse: opts.OnResponse, Username: opts.Username, Password: opts.Password,
+		})
+	}
+	if err == nil {
+		m, err = s.negotiate(d.InviteResponse.Body(), true)
+	}
 	abort(nil)
 	if !unwatch() {
 		<-finished
@@ -375,7 +466,6 @@ func (w *worker) dial(c *call, msg message) string {
 		}
 		return "failed"
 	}
-	defer m.Close()
 	if ring.Err() != nil {
 		cleanup, done := context.WithTimeout(context.Background(), time.Second)
 		defer done()

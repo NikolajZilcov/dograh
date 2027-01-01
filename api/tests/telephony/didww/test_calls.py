@@ -214,6 +214,43 @@ async def test_locked_setup_skips_entire_workspace(world, sessions, lock_config)
             )
 
 
+@pytest.mark.parametrize("lookup", ["get", "mget"])
+async def test_cancel_during_presence_lookup(world, monkeypatch, lookup):
+    from api.services.telephony.outbound_call import PlacementCancelled
+    from api.tests.telephony.didww.test_deployment import isolated
+
+    if lookup == "mget":
+        monkeypatch.delenv("DOGRAH_DIDWW_LOOPBACK_PORT")
+        for key, value in isolated().items():
+            monkeypatch.setenv(key, value)
+    getattr(world.redis, lookup).side_effect = asyncio.CancelledError
+    monkeypatch.setattr(db_client, "submit_sip", AsyncMock())
+    with pytest.raises(PlacementCancelled):
+        await world.place()
+    db_client.submit_sip.assert_not_awaited()
+
+
+async def test_cancel_during_definite_deferral(world, monkeypatch):
+    from api.db.sip_attempt_client import SipAdmissionDeferred
+    from api.services.telephony.outbound_call import PlacementCancelled
+
+    submitting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def defer(*args):
+        submitting.set()
+        await release.wait()
+        raise SipAdmissionDeferred
+
+    monkeypatch.setattr(db_client, "submit_sip", defer)
+    placing = asyncio.create_task(world.place())
+    await asyncio.wait_for(submitting.wait(), 2)
+    placing.cancel()
+    release.set()
+    with pytest.raises(PlacementCancelled):
+        await placing
+
+
 async def test_burst_reserves_queued_and_live_capacity(world):
     w = world
     w.redis.get.return_value = b"1"
@@ -279,6 +316,43 @@ async def test_undialed_contact_deferral(world, sessions, stage):
         w.org, campaign.workflow_id, campaign.created_by, w.cfg, campaign.id, contact.id
     )
     assert await db_client.claim_sip("b", "didww", calls.outbound_route)
+
+
+async def test_other_deployment_cannot_consume_or_retire_queued_call(world):
+    key = (await world.place()).call_id
+    incompatible = "didww-out-" + "0" * 32 + "-"
+    assert not await db_client.sip_waiting(incompatible)
+    assert not await db_client.claim_sip(
+        "other", "didww", calls.outbound_route, incompatible
+    )
+    assert await db_client.sip_waiting("didww-out-") == key
+    claim = await db_client.claim_sip(
+        "owner", "didww", calls.outbound_route, "didww-out-"
+    )
+    assert claim[0] == key
+
+
+async def test_stop_after_claim_defers_before_dial_write(world, sessions):
+    w = world
+    async with sessions.begin() as s:
+        run = await s.get(WorkflowRunModel, w.run)
+        run.campaign_id = w.campaign.id
+        run.queued_run_id = w.contact.id
+    key = (await w.place()).call_id
+    worker = AsyncMock()
+    worker.ready = asyncio.Event()
+    worker.ready.set()
+    manager = calls.Manager(worker, 5070)
+    claim = await db_client.claim_sip(manager.owner, "didww", calls.outbound_route)
+    assert claim[0] == key
+    manager.stop.set()
+    await manager.outgoing(claim, calls.cutoff(), "out-hold")
+    worker.start_dial.assert_not_awaited()
+    worker.request.assert_awaited_once_with("release", "out-hold")
+    w.release.assert_awaited_once()
+    async with sessions.begin() as s:
+        assert (await s.get(QueuedRunModel, w.contact.id)).state == "queued"
+        assert (await s.get(SipCallAttemptModel, key)).end_reason == "deferred"
 
 
 async def test_single_dial_and_report_under_contention(world, monkeypatch):
@@ -427,6 +501,8 @@ async def test_orphan_never_redials(world, sessions, stage):
         run = await db_client.get_workflow_run(w.run, organization_id=w.org)
         assert run.gathered_context["call_tags"] == ["call_interrupted"]
         assert run.gathered_context["call_disposition"] == "error"
+        assert run.logs["sip_local_loss"] is True
+        assert not run.logs.get("provider_terminated")
     w.release.assert_awaited_once()
 
 
@@ -563,6 +639,8 @@ async def test_ipc_loss_never_reports_a_cancellation_or_reopens_dial(world):
     key = (await w.place()).call_id
     worker = AsyncMock()
     worker.start_dial.side_effect = ConnectionError
+    worker.ready = asyncio.Event()
+    worker.ready.set()
     manager = calls.Manager(worker, 5070)
     claim = await db_client.claim_sip(manager.owner, "didww", calls.outbound_route)
     with pytest.raises(ConnectionError):
@@ -579,6 +657,8 @@ async def test_manager_hangup_during_ringing(world, monkeypatch):
     key = (await w.place()).call_id
     worker = AsyncMock()
     call = Call(worker, "out", "a", TO)
+    worker.ready = asyncio.Event()
+    worker.ready.set()
     manager = calls.Manager(worker, 5070)
     claim = await db_client.claim_sip(manager.owner, "didww", calls.outbound_route)
 

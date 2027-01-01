@@ -31,6 +31,12 @@ interface Props {
 export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Props) {
   const { getAccessToken } = useAuth();
   const [status, setStatus] = useState<DidwwStatus>();
+  const [endpoint, setEndpoint] = useState("");
+  const receivers = Object.keys(status?.endpoints ?? {});
+  const target = receivers.includes(endpoint) ? endpoint : receivers[0];
+  const receiver = target ? status?.endpoints[target] : status?.receiver && status.receiver + ":5060";
+  const trunk = target ? status?.trunks[target] : status?.inbound_id;
+  const calling = status?.local_testing || status?.public_outbound;
   const [numberId, setNumberId] = useState<number>();
   const [preview, setPreview] = useState<DidwwPreview>();
   const [busy, setBusy] = useState(false);
@@ -67,7 +73,14 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
         headers: { Authorization: `Bearer ${token}` },
         path: { config_id: configId },
         body: action === "transfer_policy" ? { action, transfer_policy: policy } :
-          { action, number_id: numberId, confirmation: action === "approve" ? selected?.address_normalized : preview?.confirmation },
+          action === "sync_egress" ? {
+            action, egress: status?.egress,
+            confirmation: status?.outbound_id + ":" + status?.previous_egress.join(","),
+          } : {
+            action, number_id: numberId,
+            ...(target ? { endpoint: target, egress: status?.egress } : {}),
+            confirmation: action === "approve" ? selected?.address_normalized : preview?.confirmation,
+          },
       });
       if (!result.data) {
         setError(detailFromError(result.error));
@@ -92,7 +105,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
       <CardHeader>
         <CardTitle>DIDWW setup</CardTitle>
         <CardDescription>
-          Live calling is not connected yet. Preparing a trunk creates or checks it in DIDWW.
+          Preparing a trunk creates or checks it in DIDWW.
           Assigning an agent does not change routing. Deleting here leaves carrier routes and trunks intact.
         </CardDescription>
       </CardHeader>
@@ -112,7 +125,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                 )}
               </div>
             ) : <p>Manual setup. Add an API key in Edit to sync numbers and manage trunks.</p>}
-            {canManage && (status.access.dids || status.local_testing) && (
+            {canManage && (status.access.dids || calling) && (
               <label className="flex flex-wrap items-center gap-2">
                 Setup number
                 <select
@@ -123,7 +136,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                 >
                   <option value="">Select a number</option>
                   {active.map((n) => (
-                    <option key={n.id} value={n.id} disabled={!status.local_testing && !didId(n)}>
+                    <option key={n.id} value={n.id} disabled={!calling && !didId(n)}>
                       {n.address} · {n.inbound_workflow_name || "No agent"}
                     </option>
                   ))}
@@ -133,18 +146,24 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
             <div className="grid gap-4 md:grid-cols-2">
               <section className="space-y-2 rounded-md border p-3">
                 <h3 className="font-medium">Inbound</h3>
-                <p>{status.receiver
-                  ? `Receiver: ${status.receiver}:5060 UDP. Use +{DID} and digest authentication without registration.`
+                {target && <label>Receiver endpoint
+                  <select value={target} disabled={busy || !!preview}
+                    onChange={(event) => setEndpoint(event.target.value)} className="ml-2 rounded-md border bg-background p-2">
+                    {receivers.map((id) => <option key={id} value={id}>{id} · {status.endpoints[id]}</option>)}
+                  </select>
+                </label>}
+                <p>{receiver
+                  ? `Receiver: ${receiver} UDP. Use +{DID} and digest authentication without registration.`
                   : "Ask the operator for a public Dograh SIP receiver before preparing a trunk."}</p>
-                {status.inbound_id && <p className="break-all">Trunk: {status.inbound_id}</p>}
+                {trunk && <p className="break-all">Trunk: {trunk}</p>}
                 {!status.routing_enabled && <p>Route changes disabled until the receiver is ready.</p>}
                 {!!status.verified_routes.length && <p>Previously verified: {status.verified_routes.join(", ")}</p>}
                 {canManage && status.access.voice_in_trunks && (
                   <div className="flex flex-wrap gap-2">
-                    <Button size="sm" variant="outline" disabled={busy || !status.receiver} onClick={() => run("inbound")}>
-                      {status.inbound_id ? "Verify inbound trunk" : "Prepare inbound trunk"}
+                    <Button size="sm" variant="outline" disabled={busy || !receiver} onClick={() => run("inbound")}>
+                      {trunk ? "Verify inbound trunk" : "Prepare inbound trunk"}
                     </Button>
-                    <Button size="sm" disabled={busy || !synced || !selected?.inbound_workflow_id || !status.inbound_id}
+                    <Button size="sm" disabled={busy || !synced || !selected?.inbound_workflow_id || !trunk}
                       onClick={() => run("preview")}>
                       Preview route
                     </Button>
@@ -153,9 +172,11 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
               </section>
               <section className="space-y-2 rounded-md border p-3">
                 <h3 className="font-medium">Outbound · {status.attested_number ? "Approval recorded for " + status.attested_number : "Approval unconfirmed"}</h3>
-                {canManage && status.local_testing && status.outbound_credentials && (
+                {canManage && calling && status.outbound_credentials && (
                   <div className="space-y-2">
-                    <p>Local test peer only. Use test credentials and the authorized default or trunk number. This does not enable live calls.</p>
+                    <p>{status.public_outbound
+                      ? "Live calls: confirm you have restricted both SIP and RTP to the listed IPs in DIDWW."
+                      : "Local test peer only. Use test credentials and the authorized default or trunk number. This does not enable live calls."}</p>
                     <Button size="sm" disabled={busy || !selected} onClick={() => run("approve")}>
                       I confirm DIDWW approval for {selected?.address ?? "the selected number"}
                     </Button>
@@ -163,8 +184,15 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                 )}
                 <p>Ask the DIDWW owner to verify calling approval separately from API access.</p>
                 <p>{status.source
-                  ? `Restrict SIP and RTP to ${status.source}/32. Only the selected caller ID is allowed.`
+                  ? `Restrict SIP and RTP to ${target ? status.egress.join("/32, ") : status.source}/32. Only the selected caller ID is allowed.`
                   : "Ask the operator to set the public SIP and RTP source IP."}</p>
+                {canManage && target && status.outbound_id && (status.pending_egress || status.previous_egress.join() !== status.egress.join()) && (
+                  <div className="space-y-2">
+                    {status.pending_egress && <p>Pending IP change: {status.pending_egress.join(", ")}. Check the carrier settings before applying the current list.</p>}
+                    <p>Last verified: {status.previous_egress.join(", ")}. Restrict SIP and RTP to {status.egress.join(", ")}. This resets approval and transfer limits.</p>
+                    <Button disabled={busy} onClick={() => run("sync_egress")}>Confirm IP changes</Button>
+                  </div>
+                )}
                 {status.outbound_id && <p className="break-all">Trunk: {status.outbound_id}</p>}
                 {status.outbound_id && !status.outbound_credentials && <p>Credentials masked. Enter the original SIP pair in Edit.</p>}
                 {canManage && status.access.voice_out_trunks && (
@@ -176,7 +204,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
                 )}
               </section>
             </div>
-            {canManage && status.local_testing && (status.attested_number || status.transfer_policy) && (
+            {canManage && calling && (status.attested_number || status.transfer_policy) && (
               <form className="space-y-3 rounded-md border p-3"
                 key={JSON.stringify([configId, status.transfer_policy])}
                 onSubmit={(event) => {
@@ -226,7 +254,7 @@ export function DidwwSetupCard({ configId, numbers, canManage, onChanged }: Prop
               <AlertDialogTitle>Change the route for {preview?.address}?</AlertDialogTitle>
               <AlertDialogDescription className="break-words">
                 Agent #{preview?.workflow}. Current trunk: {preview?.previous ?? "Unassigned"}.
-                New trunk: {preview?.target} at {preview?.ip}:5060. This can interrupt live calls.
+                New trunk: {preview?.target} at {preview?.ip}:{preview?.port ?? 5060}. This can interrupt live calls.
                 Only confirm after verifying the receiver. The preview expires in five minutes.
               </AlertDialogDescription>
             </AlertDialogHeader>

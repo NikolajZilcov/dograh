@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"net"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,7 +17,6 @@ import (
 	"github.com/icholy/digest"
 )
 
-// No external signaling or media until the carrier profile is verified.
 const host = "127.0.0.1"
 
 var number = regexp.MustCompile(`^\+?[0-9]{1,15}$`)
@@ -33,6 +33,7 @@ type challenge struct {
 	deadline time.Time
 }
 type gate struct {
+	network *network
 	routes  map[string][]route
 	timeout time.Duration
 	proxy   bool
@@ -41,7 +42,7 @@ type gate struct {
 }
 
 func (g *gate) filter(info sip.TransportReadProps, data []byte) ([]byte, error) {
-	if info.LocalAddr.(*net.UDPAddr).IP.String() != host || info.RemoteAddr.(*net.UDPAddr).IP.String() != host || !g.allowed(data) {
+	if info.LocalAddr.(*net.UDPAddr).IP.String() != g.network.Bind || !contains(g.network.SignalSources, info.RemoteAddr.(*net.UDPAddr).IP.String()) || !g.allowed(data) {
 		return nil, nil
 	}
 	return data, nil
@@ -99,9 +100,16 @@ func (g *gate) allowed(data []byte) bool {
 		}
 	}
 	msg, err := sip.ParseMessage(data)
-	if err != nil || msg.Via() == nil || msg.Via().Host != host || len(msg.GetHeaders("Via")) != 1 ||
+	if err != nil || msg.Via() == nil || len(msg.GetHeaders("Via")) != 1 ||
 		msg.From() == nil || msg.To() == nil || msg.CSeq() == nil || msg.CallID() == nil ||
 		len(msg.GetHeaders("Content-Length")) != 1 || len(body) != len(msg.Body()) {
+		return false
+	}
+	if fields[0] == "SIP/2.0" {
+		if msg.Via().Host != g.network.Address {
+			return false
+		}
+	} else if !contains(g.network.SignalSources, msg.Via().Host) {
 		return false
 	}
 	if req, ok := msg.(*sip.Request); ok && req.Method == sip.INVITE {
@@ -114,7 +122,7 @@ func (g *gate) allowed(data []byte) bool {
 		if !ok {
 			return false
 		}
-		if len(contacts) != 1 || c.Address.Host != host || c.Address.Port < 1 || c.Address.Port > 65535 || c.Address.Scheme != "sip" || len(c.Address.Headers) > 0 {
+		if len(contacts) != 1 || !contains(g.network.SignalSources, c.Address.Host) || c.Address.Port < 0 || c.Address.Port > 65535 || c.Address.Scheme != "sip" || len(c.Address.Headers) > 0 {
 			return false
 		}
 		for _, p := range c.Address.UriParams {
@@ -123,10 +131,12 @@ func (g *gate) allowed(data []byte) bool {
 			}
 		}
 	}
-	return body == "" || localSDP(body)
+	// A 2xx establishes a dialog even with unusable SDP. The dialer
+	// validates it before opening media and owns ACK/BYE on failure.
+	return body == "" || fields[0] == "SIP/2.0" || allowedSDP(body, g.network.MediaSources)
 }
 
-func localSDP(body string) bool {
+func allowedSDP(body string, sources []netip.Prefix) bool {
 	connections, streams := 0, 0
 	for _, line := range strings.Split(body, "\r\n") {
 		if strings.ContainsAny(line, "\n\r\x00") {
@@ -135,7 +145,7 @@ func localSDP(body string) bool {
 		switch {
 		case strings.HasPrefix(line, "c="):
 			connections++
-			if line != "c=IN IP4 "+host {
+			if !strings.HasPrefix(line, "c=IN IP4 ") || !contains(sources, strings.TrimPrefix(line, "c=IN IP4 ")) {
 				return false
 			}
 		case strings.HasPrefix(line, "m="):

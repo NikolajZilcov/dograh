@@ -37,11 +37,12 @@ A cold build needs access to `go.dev` and the Go module proxy.
 | `scripts/setup_requirements.sh` / `.ps1` | When `DOGRAH_SIP_ENABLED=1` in the shell | No |
 | `api/Dockerfile` | Always, in the `sip-builder` stage | No |
 | `.devcontainer/Dockerfile` | Always, into the venv template | No |
-| `docker-compose.yaml` | Uses the API image | Only with `--profile sip`; `network_mode: none` |
+| `docker-compose.yaml` | Uses the API image | Only with `--profile sip`; `network_mode: none` unless `docker-compose.sip.yaml` is added |
+| `deploy/helm/dograh` | Uses the API image | Only with `sip.enabled=true`; see [[sip-deployment]] |
 | `.github/workflows/api-tests.yml` | Yes | Go format, vet and race checks, then pytest |
 
 Set `DOGRAH_SIP_ENABLED=1` for both `dev.py setup` (build) and `dev.py up`
-(start). `api/.env` overrides the shell in `dev.py`. Both image builds share
+(start). `dev.py` supports loopback mode only. `api/.env` overrides the shell in `dev.py`. Both image builds share
 BuildKit caches for the SDK, modules and build output. The final API image
 contains the binary and source archive, not the Go toolchain.
 

@@ -23,7 +23,9 @@ from api.db.telephony_setup import (
 from api.routes.secret_safe import SecretSafeRoute
 from api.services.authz.context import require
 from api.services.authz.permissions import Perm
+from api.services.sip_runtime.config import deployment
 
+from . import presence
 from .client import Client, DidwwError, check_access
 from .provisioning import (
     IN,
@@ -35,13 +37,15 @@ from .provisioning import (
     provision,
     public_ip,
     route_snapshot,
+    sync_egress,
 )
 from .setup import (
     DidwwTransferPolicy,
     approval_key,
     approved_address,
+    calling_enabled,
     eligible_number,
-    loopback_port,
+    receiver_for,
     transfer_policy,
 )
 
@@ -49,6 +53,12 @@ router = APIRouter(prefix="/didww/{config_id}", route_class=SecretSafeRoute)
 
 
 class DidwwStatus(BaseModel):
+    endpoints: dict[str, str]
+    trunks: dict[str, str]
+    egress: list[str]
+    previous_egress: list[str]
+    pending_egress: list[str] | None = None
+    public_outbound: bool
     has_key: bool
     access: dict[str, bool]
     receiver: str | None
@@ -68,6 +78,7 @@ class DidwwAction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal[
         "check",
+        "sync_egress",
         "inbound",
         "outbound",
         "preview",
@@ -76,12 +87,14 @@ class DidwwAction(BaseModel):
         "transfer_policy",
     ]
     transfer_policy: DidwwTransferPolicy | None = None
+    endpoint: str | None = None
+    egress: list[str] | None = None
     number_id: int | None = None
     confirmation: str | None = None
 
     @property
     def scope(self) -> SetupScope:
-        if self.action in ("inbound", "check", "transfer_policy"):
+        if self.action in ("inbound", "check", "transfer_policy", "sync_egress"):
             return "configuration"
         if self.action in ("outbound", "approve"):
             return "number"
@@ -94,6 +107,7 @@ class DidwwPreview(BaseModel):
     previous: str | None
     target: str
     ip: str
+    port: int
     confirmation: str
 
 
@@ -102,21 +116,41 @@ class DidwwResult(BaseModel):
     preview: DidwwPreview | None = None
 
 
-def status(credentials):
+def status(credentials, numbers=()):
     setup = credentials["didww_setup"]
     inbound = setup.get("inbound", {})
     outbound = setup.get("outbound", {})
-    receiver = public_ip(os.getenv("DOGRAH_DIDWW_RECEIVER_IP"))
+    config = deployment()
+    endpoints = config.endpoints if config.mode == "public" else ()
+    receiver = (
+        endpoints[0].address
+        if endpoints
+        else public_ip(os.getenv("DOGRAH_DIDWW_RECEIVER_IP"))
+    )
     return DidwwStatus(
-        local_testing=bool(loopback_port()),
+        endpoints={e.id: f"{e.address}:{e.port}" for e in endpoints},
+        trunks={
+            e.id: item["id"]
+            for e in endpoints
+            if (item := receiver_for(setup, e)).get("verified")
+        },
+        egress=config.egress,
+        previous_egress=outbound.get("egress", [outbound["ip"]]) if outbound else [],
+        pending_egress=outbound.get("pending_egress"),
+        public_outbound=bool(endpoints and config.outbound),
+        local_testing=not endpoints and calling_enabled(),
         transfer_policy=transfer_policy(credentials),
-        attested_number=setup.get("approval", {}).get("address"),
+        attested_number=approved_address(credentials, numbers),
         has_key=bool(credentials.get("api_key")),
         access=setup.get("access", {}),
         receiver=receiver,
-        source=public_ip(os.getenv("DOGRAH_DIDWW_SOURCE_IP")),
+        source=config.egress[0]
+        if endpoints
+        else public_ip(os.getenv("DOGRAH_DIDWW_SOURCE_IP")),
         routing_enabled=bool(
-            receiver and os.getenv("DOGRAH_DIDWW_RECEIVER_READY") == "1"
+            config.mode != "isolated"
+            and receiver
+            and os.getenv("DOGRAH_DIDWW_RECEIVER_READY") == "1"
         ),
         inbound_id=inbound.get("id") if inbound.get("verified") else None,
         outbound_id=outbound.get("id") if outbound.get("verified") else None,
@@ -141,18 +175,31 @@ async def configuration(config_id, org):
 async def didww_setup_status(
     config_id: int, user: Annotated[UserModel, Depends(require(Perm.SETTINGS_READ))]
 ) -> DidwwStatus:
-    return status(
-        (await configuration(config_id, user.selected_organization_id)).credentials
-    )
+    config = await configuration(config_id, user.selected_organization_id)
+    return await current_status(config.id, config.credentials)
+
+
+async def current_status(config_id, credentials):
+    numbers = await db_client.list_phone_numbers_for_config(config_id)
+    return status(credentials, [n for n in numbers if n.is_active])
 
 
 async def execute(selection: TelephonySetup, http, action: DidwwAction):
+    config_id = selection.config.id
     credentials = deepcopy(selection.config.credentials)
     setup = credentials["didww_setup"]
     current = status(credentials)
     check(current.has_key, "Add a DIDWW API key or use manual SIP setup.")
     client = Client(credentials["api_key"], http)
     direction = action.action
+    config = deployment()
+    check(config.mode != "isolated", "Carrier actions are disabled in isolated mode.")
+    endpoint = config.select(action.endpoint)
+    if config.endpoints and direction in ("inbound", "preview", "confirm"):
+        check(endpoint, "Select a configured receiver.")
+    receiver = endpoint.address if endpoint else current.receiver
+    item = receiver_for(setup, endpoint)
+    mapped = direction == "inbound" and endpoint and item is not setup.get("inbound")
 
     async def persist():
         await selection.checkpoint(credentials)
@@ -164,15 +211,27 @@ async def execute(selection: TelephonySetup, http, action: DidwwAction):
             if latest is None or item.get("id") or not item.get("pending"):
                 return
             state = latest.get("didww_setup", {})
-            if state.get(direction) == item:
-                del state[direction]
+            entries = state.get("receivers", {}) if mapped else state
+            key = endpoint.id if mapped else direction
+            if entries.get(key) == item:
+                del entries[key]
                 await selection.save_credentials(latest)
 
     preview = None
     if direction == "check":
         setup["access"] = await check_access(client)
+    elif direction == "sync_egress":
+        check(
+            config.mode == "public"
+            and current.outbound_id
+            and action.egress == config.egress
+            and action.confirmation
+            == current.outbound_id + ":" + ",".join(current.previous_egress),
+            "Egress preview changed. Refresh and verify the IPs.",
+        )
+        await sync_egress(client, setup, config.egress, persist)
     elif direction in ("inbound", "outbound"):
-        ip = current.receiver if direction == "inbound" else current.source
+        ip = receiver if direction == "inbound" else current.source
         check(ip, "Ask the operator to configure a public Dograh SIP IP first.")
         kind = IN if direction == "inbound" else OUT
         did = (
@@ -180,13 +239,24 @@ async def execute(selection: TelephonySetup, http, action: DidwwAction):
             if kind == OUT
             else None
         )
-        if direction not in setup:
+        entries = setup.setdefault("receivers", {}) if mapped else setup
+        key = endpoint.id if mapped else direction
+        if key not in entries:
             check(
                 not credentials.get(direction + "_user"),
                 "Manual SIP settings already exist for this direction.",
             )
-            setup[direction] = intent(kind, ip, did)
-        item = setup[direction]
+            entries[key] = intent(kind, ip, did)
+            if mapped:
+                entries[key]["port"] = endpoint.port
+            if kind == OUT and config.endpoints:
+                entries[key]["egress"] = config.egress
+        item = entries[key]
+        if kind == IN and endpoint:
+            check(
+                item.get("port", 5060) == endpoint.port,
+                "Use a new endpoint ID for a new port.",
+            )
         check(
             item["ip"] == ip and item.get("did") == did,
             "The original trunk has different IP or caller ID settings. Review it in DIDWW.",
@@ -213,9 +283,15 @@ async def execute(selection: TelephonySetup, http, action: DidwwAction):
             client,
             selection.config,
             selection.number,
-            setup.get("inbound", {}),
-            current.receiver,
+            item,
+            receiver,
+            [setup.get("inbound", {}), *setup.get("receivers", {}).values()],
         )
+        if endpoint:
+            from api.tasks.arq import get_arq_redis
+
+            live = await presence.available(await get_arq_redis(), config)
+            check(endpoint.id in live, "Selected receiver is unavailable or draining.")
         if direction == "preview":
             token = secrets.token_urlsafe(24)
             setup["preview"] = {
@@ -232,7 +308,9 @@ async def execute(selection: TelephonySetup, http, action: DidwwAction):
             await apply_route(client, snapshot, selection.number)
             setup.setdefault("receipts", {})[snapshot["address"]] = snapshot
     await selection.save_credentials(credentials)
-    return DidwwResult(status=status(credentials), preview=preview)
+    return DidwwResult(
+        status=await current_status(config_id, credentials), preview=preview
+    )
 
 
 @router.post("/setup", operation_id="didwwSetupAction")
@@ -265,17 +343,17 @@ async def didww_setup_action(
                 if action.transfer_policy:
                     numbers = await db_client.list_phone_numbers_for_config(config_id)
                     check(
-                        loopback_port()
+                        calling_enabled()
                         and approved_address(
                             credentials, [n for n in numbers if n.is_active]
                         ),
-                        "Confirm local test caller ID approval first.",
+                        "Confirm caller ID approval first.",
                     )
                     setup["transfer_policy"] = action.transfer_policy.model_dump()
                 else:
                     setup.pop("transfer_policy", None)
                 await selection.save_credentials(credentials)
-                return DidwwResult(status=status(credentials))
+                return DidwwResult(status=await current_status(config_id, credentials))
             if action.action == "approve":
                 credentials = deepcopy(selection.config.credentials)
                 numbers = await db_client.list_phone_numbers_for_config(config_id)
@@ -283,21 +361,29 @@ async def didww_setup_action(
                     credentials, [n for n in numbers if n.is_active]
                 )
                 check(
-                    loopback_port()
+                    calling_enabled()
                     and number
                     and number.id == selection.number.id
-                    and action.confirmation == number.address_normalized,
-                    "Choose the permitted caller ID and confirm local test approval.",
+                    and action.confirmation == number.address_normalized
+                    and (
+                        deployment().mode != "public"
+                        or action.egress == deployment().egress
+                    ),
+                    "Choose the permitted caller ID and confirm caller ID and egress approval.",
                 )
-                credentials["didww_setup"]["approval"] = {
+                setup = credentials["didww_setup"]
+                approval = approval_key(credentials, number.address_normalized)
+                if setup.get("approval", {}).get("key") != approval:
+                    setup.pop("transfer_policy", None)
+                setup["approval"] = {
                     "user_id": user.id,
                     "at": time.time(),
                     "address": number.address_normalized,
                     "number_id": number.id,
-                    "key": approval_key(credentials, number.address_normalized),
+                    "key": approval,
                 }
                 await selection.save_credentials(credentials)
-                return DidwwResult(status=status(credentials))
+                return DidwwResult(status=await current_status(config_id, credentials))
             return await execute(selection, http, action)
     except TelephonySetupConflict as exc:
         raise HTTPException(409, str(exc)) from None

@@ -27,7 +27,7 @@ from api.services.campaign.errors import (
 from api.services.campaign.traffic_split import campaign_split, pick_variant
 from api.services.quota_service import authorize_workflow_run_start
 from api.services.telephony.base import CallNotSubmittedError
-from api.services.telephony.outbound_call import OutboundAttempt
+from api.services.telephony.outbound_call import OutboundAttempt, PlacementCancelled
 from api.services.workflow.initial_context import merge_external_initial_context
 from api.services.workflow.run_creation import prepare_workflow_run_inputs
 from api.services.workflow_run_failure import build_run_failure_event
@@ -421,6 +421,9 @@ class CampaignCallDispatcher:
                     workflow_id=workflow_id,
                     organization_id=campaign.organization_id,
                 )
+            except PlacementCancelled:
+                attempted = False
+                raise
             except CallNotSubmittedError as exc:
                 attempted = False
                 raise CampaignAdmissionDeferred(str(exc), 30) from exc

@@ -38,6 +38,7 @@ from api.routes.main import router as main_router
 from api.services.content_access import audit_context
 from api.services.entitlements import ERROR_CODE_HEADER
 from api.services.pipecat.runtime import voice_runtime
+from api.services.sip_runtime.config import deployment
 
 API_PREFIX = "/api/v1"
 
@@ -56,6 +57,13 @@ async def _finish_pending_work() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    try:
+        deployment()
+    except (ValueError, RecursionError):
+        raise RuntimeError(
+            "Invalid DOGRAH_SIP_MODE, DOGRAH_SIP_ENDPOINTS, "
+            "DOGRAH_SIP_PEER_PORT or DOGRAH_DIDWW_LOOPBACK_PORT"
+        ) from None
     async with mcp_app.lifespan(app), voice_runtime(_finish_pending_work):
         yield
 

@@ -1,0 +1,120 @@
+{{- $sip := .Values.sip | default dict }}
+{{- if $sip.enabled }}
+{{- if or (not $sip.endpoints) (not $sip.peer) (not $sip.signalSources) (not $sip.mediaSources) }}
+{{- fail "sip requires endpoints, peer, signalSources and mediaSources" }}
+{{- end }}
+{{- if lt (int $sip.terminationGracePeriodSeconds) (int (add $sip.drainSeconds 75)) }}
+{{- fail "sip termination grace must include drainSeconds plus 75 seconds" }}
+{{- end }}
+{{- if or (ne (mod $sip.rtpStart 2) 0) (ne (mod $sip.rtpEnd 2) 1) (lt (add 1 (sub $sip.rtpEnd $sip.rtpStart)) (mul 2 (add 1 $sip.capacity))) }}
+{{- fail "sip requires even/odd RTP pairs for capacity plus one transfer" }}
+{{- end }}
+{{- $seen := dict }}
+{{- range $endpoint := $sip.endpoints }}
+{{- range $field := list "node" "id" "address" "media" }}
+{{- $key := printf "%s:%s" $field (index $endpoint $field) }}
+{{- if hasKey $seen $key }}{{ fail "duplicate sip endpoint identity or address" }}{{ end }}
+{{- $_ := set $seen $key true }}
+{{- end }}
+{{- if and (ge (int $endpoint.port) (int $sip.rtpStart)) (le (int $endpoint.port) (int $sip.rtpEnd)) }}{{ fail "SIP port overlaps RTP range" }}{{ end }}
+{{- end }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "dograh.fullname" . }}-sip
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dograh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: sip
+spec:
+  minReadySeconds: 10
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  selector:
+    matchLabels:
+      {{- include "dograh.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: sip
+  template:
+    metadata:
+      labels:
+        {{- include "dograh.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: sip
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: {{ $sip.terminationGracePeriodSeconds }}
+      serviceAccountName: {{ include "dograh.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              {{- range $sip.endpoints }}
+              - matchFields:
+                  - key: metadata.name
+                    operator: In
+                    values: [{{ .node | quote }}]
+              {{- end }}
+      containers:
+        - name: sip
+          image: {{ include "dograh.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "api.services.sip_runtime"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          envFrom:
+            {{- include "dograh.backendEnvFrom" . | nindent 12 }}
+          env:
+            {{- include "dograh.dbEnv" . | nindent 12 }}
+            - name: DOGRAH_SIP_NODE
+              valueFrom:
+                fieldRef: {fieldPath: spec.nodeName}
+            - name: DOGRAH_SIP_BIND
+              valueFrom:
+                fieldRef: {fieldPath: status.hostIP}
+            - name: DOGRAH_SIP_PEER
+              value: {{ $sip.peer | quote }}
+            - name: DOGRAH_SIP_SIGNAL_SOURCES
+              value: {{ join "," $sip.signalSources | quote }}
+            - name: DOGRAH_SIP_MEDIA_SOURCES
+              value: {{ join "," $sip.mediaSources | quote }}
+            - name: DOGRAH_SIP_RTP_START
+              value: {{ $sip.rtpStart | quote }}
+            - name: DOGRAH_SIP_RTP_END
+              value: {{ $sip.rtpEnd | quote }}
+            - name: DOGRAH_SIP_CAPACITY
+              value: {{ $sip.capacity | quote }}
+            - name: DOGRAH_SIP_DRAIN_SECONDS
+              value: {{ $sip.drainSeconds | quote }}
+          startupProbe:
+            exec:
+              command: ["python", "-m", "api.services.sip_runtime", "live"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["python", "-m", "api.services.sip_runtime", "ready"]
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 1
+          livenessProbe:
+            exec:
+              command: ["python", "-m", "api.services.sip_runtime", "live"]
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml $sip.resources | nindent 12 }}
+{{- end }}

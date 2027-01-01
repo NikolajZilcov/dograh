@@ -1,4 +1,4 @@
-"""One loopback helper owns signaling, media and the workflow for each claim."""
+"""One helper owns signaling, media and the workflow for each claim."""
 
 import asyncio
 import hashlib
@@ -10,6 +10,8 @@ from loguru import logger
 
 from api.db import db_client
 from api.services.pipecat.run_pipeline import run_pipeline_telephony
+from api.services.sip_runtime.config import deployment
+from api.services.sip_runtime.health import beat
 from api.services.sip_runtime.worker import Route
 from api.services.telephony.base import transfer_tool_enabled
 from api.services.telephony.factory import get_telephony_provider_by_id
@@ -20,8 +22,9 @@ from api.services.telephony.inbound_call import (
 )
 from api.tasks.arq import get_arq_redis
 
+from . import presence
 from .outcomes import report
-from .setup import E164, approved_address, sip_pair
+from .setup import E164, approved_address, assigned_receiver, sip_pair
 from .transfers import TransferSession, current_session
 
 
@@ -40,9 +43,17 @@ def outbound_route(credentials, numbers, row):
     return None
 
 
-def inbound_routes(candidates):
+def inbound_routes(candidates, endpoint=None):
     for config, number, workflow in candidates:
-        pair = sip_pair(config.credentials, "inbound")
+        credentials = config.credentials
+        if endpoint:
+            state = credentials.get("didww_setup", {})
+            if state.get("receivers") or state.get("inbound"):
+                trunk = assigned_receiver(state, endpoint, number)
+                if not trunk:
+                    continue
+                credentials = {**credentials, "didww_setup": {"inbound": trunk}}
+        pair = sip_pair(credentials, "inbound")
         did = number.address_normalized
         if not pair or not E164.fullmatch(did or ""):
             continue
@@ -53,17 +64,32 @@ def inbound_routes(candidates):
 
 
 class Manager:
-    def __init__(self, worker, port):
+    def __init__(self, worker, port, *, endpoint=None, drain=0):
         self.worker = worker
         self.port = port
         self.owner = uuid4().hex
         self.routes = {}
         self.tasks = set()
         self.stopping = False
+        self.endpoint = endpoint
+        self.config = deployment()
+        self.drain_seconds = drain
+        self.draining = False
+        self.online_until = 0
+        self.stop = asyncio.Event()
+
+    def accepting(self):
+        return not (self.draining or self.stopping or self.stop.is_set()) and (
+            not self.endpoint or time.monotonic() < self.online_until
+        )
 
     async def refresh(self):
+        if self.endpoint and not self.config.inbound:
+            return
         candidates = await db_client.sip_routes("didww")
-        routes = {route.id: route for route, _, _ in inbound_routes(candidates)}
+        routes = {
+            route.id: route for route, _, _ in inbound_routes(candidates, self.endpoint)
+        }
         if routes != self.routes:
             # Keep the helper command bounded. Admission checks all current
             # candidates even if a duplicate falls beyond this test limit.
@@ -78,7 +104,7 @@ class Manager:
         current = await db_client.sip_routes("didww", address=route.did)
         matches = [
             (r, config, workflow_id)
-            for r, config, workflow_id in inbound_routes(current)
+            for r, config, workflow_id in inbound_routes(current, self.endpoint)
             if (r.login, r.password) == (route.login, route.password)
         ]
         if len(matches) != 1 or matches[0][0] != route:
@@ -90,7 +116,7 @@ class Manager:
         registered = False
         try:
             binding = await self.resolve(call)
-            if not binding or self.stopping:
+            if not binding or not self.accepting():
                 return
             config_id, org, workflow_id, did = binding
             workflow = await db_client.get_workflow(workflow_id, organization_id=org)
@@ -114,8 +140,8 @@ class Manager:
             async with admit_inbound_call(db_client, workflow, org, metadata) as run:
                 if (
                     call.ended.is_set()
-                    or self.stopping
                     or await self.resolve(call) != binding
+                    or not self.accepting()
                 ):
                     raise InboundCallEnded("SIP invitation withdrawn")
                 until = cutoff()
@@ -130,6 +156,8 @@ class Manager:
                     call.sip_call_id,
                 )
                 registered = True
+                if not self.accepting():
+                    raise InboundCallEnded("Worker draining")
                 try:
                     await call.accept(until=until)
                 except ConnectionError:
@@ -141,16 +169,32 @@ class Manager:
             elif not call.ended.is_set():
                 await call.reject()
 
-    async def outgoing(self, claim, until):
+    async def outgoing(self, claim, until, reservation=None):
         key, run_id, workflow_id, org, number, route = claim
-        if self.stopping or await db_client.sip_control(key, self.owner) is not False:
-            if await db_client.end_sip(key, self.owner, "canceled"):
+        canceled = await db_client.sip_control(key, self.owner) is not False
+        if (
+            canceled
+            or not self.accepting()
+            or not self.worker.ready.is_set()
+            or until <= cutoff() - 5000
+        ):
+            if reservation and self.worker.ready.is_set():
+                with suppress(ConnectionError, TimeoutError):
+                    await self.worker.request("release", reservation)
+            if await db_client.end_sip(
+                key, self.owner, "canceled" if canceled else "unplaced"
+            ):
                 await report(key)
             return
         # A failed pipe write may already have launched the INVITE. Without
         # a call handle, leave recovery to the lease and helper watchdog.
         call = await self.worker.start_dial(
-            route.id, number, self.port, credentials=route, until=until
+            route.id,
+            number,
+            self.port,
+            credentials=route,
+            until=until,
+            reservation=reservation,
         )
         try:
             await self.media(call, key, run_id, workflow_id, org, until, int(route.id))
@@ -221,7 +265,7 @@ class Manager:
         except (TimeoutError, ConnectionError):
             if not call.ended.is_set():
                 return
-        reason = call.reason
+        reason = "unplaced" if call.reason == "capacity" else call.reason
         if self.stopping and reason in ("hangup", "canceled"):
             reason = "shutdown"
         if await db_client.end_sip(key, self.owner, reason, call.status):
@@ -243,8 +287,50 @@ class Manager:
             call = await self.worker.incoming()
             self.spawn(self.incoming(call))
 
-    async def serve(self, stop):
-        backoff = 0.25
+    async def heartbeat(self):
+        redis = await get_arq_redis()
+        capacity = self.worker.settings.capacity
+        if not self.endpoint:
+            await redis.set(f"sip:didww:loopback:{self.port}", capacity, ex=4)
+            return
+        deadline = time.monotonic() + presence.TTL
+        state = await presence.renew(
+            redis, self.config, self.endpoint, self.owner, capacity, self.stop.is_set()
+        )
+        draining = state != 1 or self.stop.is_set()
+        if draining != self.draining:
+            await self.worker.request("drain" if draining else "resume")
+            self.draining = draining
+        self.online_until = deadline if state else 0
+        beat(self.accepting() and self.worker.ready.is_set())
+
+    async def place(self):
+        if not self.accepting() or not self.worker.ready.is_set():
+            return False
+        prefix = self.config.prefix
+        if not await db_client.sip_waiting(prefix):
+            return False
+        reservation = "out-" + uuid4().hex
+        if not await self.worker.request("hold", reservation):
+            return False
+        try:
+            if not self.accepting() or not self.worker.ready.is_set():
+                return False
+            until = cutoff()
+            claim = await db_client.claim_sip(
+                self.owner, "didww", outbound_route, prefix
+            )
+            if claim:
+                self.spawn(self.outgoing(claim, until, reservation))
+                reservation = None
+                return True
+            return False
+        finally:
+            if reservation and self.worker.ready.is_set():
+                await self.worker.request("release", reservation)
+
+    async def serve(self, stop, force=None):
+        self.stop = stop
         listener = asyncio.create_task(self.listen())
         refresh_at = 0
         try:
@@ -252,41 +338,40 @@ class Manager:
                 if listener.done():
                     await listener
                     return
-                if time.monotonic() >= refresh_at:
-                    try:
+                delay = 0.5
+                try:
+                    if time.monotonic() >= refresh_at:
                         async with asyncio.timeout(3):
                             await self.refresh()
-                    except Exception as exc:  # noqa: BLE001 - retain last snapshot
-                        logger.warning("SIP refresh failed ({})", type(exc).__name__)
-                        refresh_at = time.monotonic() + 2
-                    else:
                         refresh_at = time.monotonic() + 10
-                capacity = self.worker.settings.capacity
-                delay = 0.5
-                if len(self.tasks) < capacity:
-                    try:
-                        async with asyncio.timeout(3):
-                            redis = await get_arq_redis()
-                            await redis.set(
-                                f"sip:didww:loopback:{self.port}", capacity, ex=4
-                            )
-                            until = cutoff()
-                            claim = await db_client.claim_sip(
-                                self.owner, "didww", outbound_route
-                            )
-                    except Exception as exc:  # noqa: BLE001 - isolate dependencies
-                        logger.warning("SIP polling failed ({})", type(exc).__name__)
-                        delay = backoff
-                        backoff = min(2, backoff * 2)
-                    else:
-                        backoff = 0.25
-                        if claim:
-                            self.spawn(self.outgoing(claim, until))
+                    async with asyncio.timeout(3):
+                        await self.heartbeat()
+                        if (
+                            (not self.endpoint or self.config.outbound)
+                            and len(self.tasks) < self.worker.settings.capacity
+                            and await self.place()
+                        ):
                             continue
+                except Exception as exc:  # noqa: BLE001 - never admit on dependency loss
+                    self.online_until = 0
+                    if self.endpoint and self.worker.ready.is_set():
+                        beat(False)
+                    logger.warning("SIP polling failed ({})", type(exc).__name__)
                 with suppress(TimeoutError):
                     await asyncio.wait_for(stop.wait(), delay)
             if not stop.is_set():
                 raise ConnectionError("SIP helper lost")
+            if self.endpoint:
+                beat(False)
+                deadline = time.monotonic() + self.drain_seconds
+                while self.worker.ready.is_set() and not (force and force.is_set()):
+                    with suppress(Exception):
+                        async with asyncio.timeout(2):
+                            await self.heartbeat()
+                    if not self.tasks or time.monotonic() >= deadline:
+                        break
+                    beat(False)
+                    await asyncio.sleep(0.5)
         finally:
             self.stopping = True
             listener.cancel()

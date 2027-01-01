@@ -29,6 +29,7 @@ from api.services.telephony.providers.didww import routes
 from api.services.telephony.providers.didww.client import VERSION, Client, DidwwError
 from api.services.telephony.providers.didww.provider import DidwwProvider
 from api.services.telephony.providers.didww.provisioning import IN, OUT, public_ip
+from api.tests.telephony.didww.test_deployment import endpoint
 
 pytestmark = pytest.mark.asyncio
 KEY = "private-api-key"
@@ -63,6 +64,7 @@ class Carrier:
         self.lose = None
         self.fail = {}
         self.create_error = None
+        self.patch_error = None
         self.malformed = None
 
     def send(self, request):
@@ -123,7 +125,12 @@ class Carrier:
                 return httpx.Response(404)
             if request.method == "PATCH":
                 self.writes.append(body)
-                data["relationships"].update(body["data"]["relationships"])
+                if self.patch_error:
+                    return httpx.Response(self.patch_error, json={"detail": SECRET})
+                if kind == OUT:
+                    data["attributes"].update(body["data"]["attributes"])
+                else:
+                    data["relationships"].update(body["data"]["relationships"])
         else:
             if "filter[id]" in params:
                 assert params["filter[did_group.features]"] == "voice_out"
@@ -631,6 +638,124 @@ async def test_provision_retry_and_scoped_route(account, carrier, monkeypatch):
     assert len(carrier.writes) == 2
     assert (await account.api.delete(account.phone)).status_code == 200
     assert len(carrier.writes) == 2
+
+
+async def test_manual_transfer_limits_require_new_approval(account, monkeypatch):
+    result = await account.api.put(
+        account.path,
+        json={
+            "config": {
+                "provider": "didww",
+                "outbound_user": "test",
+                "outbound_password": SECRET,
+            }
+        },
+    )
+    assert result.status_code == 200
+    assert (
+        await account.api.post(account.phone + "/set-default-caller")
+    ).status_code == 200
+    monkeypatch.setenv("DOGRAH_SIP_ENABLED", "1")
+    monkeypatch.setenv("DOGRAH_DIDWW_LOOPBACK_PORT", "5070")
+    address = "+14155550100"
+    await account.act("approve", confirmation=address)
+    policy = {"destinations": ["+1415*"], "daily_seconds": 600}
+    for ip in ("8.8.8.8", "8.8.4.4"):
+        await account.act("transfer_policy", transfer_policy=policy)
+        monkeypatch.delenv("DOGRAH_DIDWW_LOOPBACK_PORT", raising=False)
+        monkeypatch.setenv("DOGRAH_SIP_MODE", "public")
+        monkeypatch.setenv("DOGRAH_SIP_PEER_PORT", "5060")
+        monkeypatch.setenv("DOGRAH_DIDWW_OUTBOUND_READY", "1")
+        monkeypatch.setenv("DOGRAH_SIP_ENDPOINTS", json.dumps([endpoint("a", ip)]))
+        result = await account.act("approve", confirmation=address, egress=[ip])
+        assert result["status"]["attested_number"] == address
+        assert result["status"]["transfer_policy"] is None
+
+
+@pytest.mark.parametrize("error", [422, 429, 503, "applied", "drift"])
+async def test_egress_recovery_after_revert(account, carrier, monkeypatch, error):
+    monkeypatch.setenv("DOGRAH_SIP_ENABLED", "1")
+    monkeypatch.setenv("DOGRAH_SIP_MODE", "public")
+    monkeypatch.setenv("DOGRAH_SIP_PEER_PORT", "5060")
+
+    def select(ip):
+        monkeypatch.setenv("DOGRAH_SIP_ENDPOINTS", json.dumps([endpoint("a", ip)]))
+
+    old, new = "8.8.8.8", "8.8.4.4"
+    select(old)
+    initial = (await account.act("outbound"))["status"]
+    confirm = initial["outbound_id"] + ":" + old
+    select(new)
+    carrier.patch_error = error if isinstance(error, int) else 503
+    definite = error in (422, 429)
+    await account.act(
+        "sync_egress", error if definite else 409, confirmation=confirm, egress=[new]
+    )
+    carrier.patch_error = None
+    select(old)
+    status = (await account.api.get(account.setup)).json()
+    assert status["pending_egress"] == (None if definite else [new])
+    attrs = carrier.rows[OUT][0]["attributes"]
+    if error == "drift":
+        attrs["allowed_rtp_ips"] = ["1.1.1.1/32"]
+        await account.act("sync_egress", 409, confirmation=confirm, egress=[old])
+        assert (await account.api.get(account.setup)).json()["pending_egress"] == [new]
+        assert len(carrier.writes) == 2
+        return
+    if error == "applied":
+        attrs.update(carrier.writes[-1]["data"]["attributes"])
+    result = await account.act("sync_egress", confirmation=confirm, egress=[old])
+    assert result["status"]["pending_egress"] is None
+    assert attrs["allowed_rtp_ips"] == [old + "/32"]
+    assert len(carrier.writes) == (3 if error == "applied" else 2)
+
+
+async def test_endpoint_changes_and_lost_patch(account, carrier, monkeypatch):
+    monkeypatch.setenv("DOGRAH_SIP_ENABLED", "1")
+    monkeypatch.setenv("DOGRAH_SIP_MODE", "public")
+    monkeypatch.setenv("DOGRAH_SIP_PEER_PORT", "5060")
+    endpoints = [endpoint("a", "8.8.8.8")]
+    monkeypatch.setenv("DOGRAH_SIP_ENDPOINTS", json.dumps(endpoints))
+    initial = (await account.act("outbound"))["status"]
+    endpoints.append(endpoint("b", "8.8.4.4"))
+    monkeypatch.setenv("DOGRAH_SIP_ENDPOINTS", json.dumps(endpoints))
+    ips = ["8.8.4.4", "8.8.8.8"]
+    confirm = initial["outbound_id"] + ":8.8.8.8"
+    await account.act("sync_egress", 409, confirmation=confirm, egress=ips[:1])
+    carrier.lose = "PATCH"
+    updated = await account.act("sync_egress", confirmation=confirm, egress=ips)
+    assert updated["status"]["previous_egress"] == ips
+    assert carrier.rows[OUT][0]["attributes"]["allowed_rtp_ips"] == [
+        ip + "/32" for ip in ips
+    ]
+    await account.act("inbound", endpoint="a")
+    status = (await account.act("inbound", endpoint="b"))["status"]
+    assert status["trunks"]["a"] != status["trunks"]["b"]
+    assert not status["routing_enabled"]
+    monkeypatch.setenv("DOGRAH_DIDWW_RECEIVER_READY", "1")
+    live = AsyncMock(return_value={"a": {}, "b": {}})
+    monkeypatch.setattr(routes.presence, "available", live)
+    monkeypatch.setattr("api.tasks.arq.get_arq_redis", AsyncMock())
+    for target in ("a", "b"):
+        preview = (await account.act("preview", endpoint=target))["preview"]
+        if target == "b":
+            assert preview["previous"] == status["trunks"]["a"]
+            live.return_value = {"a": {}}
+            await account.act(
+                "confirm", 409, endpoint=target, confirmation=preview["confirmation"]
+            )
+            await account.act("preview", 409, endpoint=target)
+            live.return_value["b"] = {}
+            preview = (await account.act("preview", endpoint=target))["preview"]
+        await account.act(
+            "confirm", endpoint=target, confirmation=preview["confirmation"]
+        )
+        assert preview["target"] == status["trunks"][target]
+    before = len(carrier.writes)
+    monkeypatch.setenv("DOGRAH_SIP_MODE", "isolated")
+    monkeypatch.setenv("DOGRAH_SIP_ENDPOINTS", json.dumps([endpoint("a", "10.1.0.2")]))
+    await account.act("inbound", 409, endpoint="a")
+    assert len(carrier.writes) == before
 
 
 async def test_outbound_masked_and_limited(account, carrier):

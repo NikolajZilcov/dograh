@@ -120,6 +120,7 @@ class SipAttemptClient(BaseDBClient):
         caller,
         destination,
         capacity,
+        owners=None,
     ):
         async with self.async_session() as session:
             run = await WorkflowRunClient._lock_outbound_start(
@@ -137,15 +138,18 @@ class SipAttemptClient(BaseDBClient):
             if state == "paused":
                 raise SipAdmissionDeferred
 
-            # One loopback peer per installation. Serialize the count and
+            # Serialize the count and
             # reservation; a presence heartbeat alone cannot bound a burst.
             await session.execute(
                 select(func.pg_advisory_xact_lock(func.hashtext("sip:admission")))
             )
+            live = Attempt.state.in_(LIVE)
+            if owners is not None:
+                live = live & Attempt.worker_id.in_(owners)
             reserved = await session.scalar(
                 select(func.count())
                 .select_from(Attempt)
-                .where(Attempt.state.in_(("queued", *LIVE)))
+                .where(or_(Attempt.state == "queued", live))
             )
             if reserved >= capacity:
                 raise SipAdmissionDeferred
@@ -217,7 +221,19 @@ class SipAttemptClient(BaseDBClient):
             await session.commit()
             return bool(result.rowcount)
 
-    async def claim_sip(self, owner, provider, authorize):
+    async def sip_waiting(self, prefix):
+        async with self.async_session() as session:
+            return await session.scalar(
+                select(Attempt.id)
+                .where(
+                    Attempt.state == "queued",
+                    Attempt.id.startswith(prefix),
+                    func.length(Attempt.id) == len(prefix) + 32,
+                )
+                .limit(1)
+            )
+
+    async def claim_sip(self, owner, provider, authorize, prefix=None):
         """Validate under lock; return private credentials only to the winner."""
         async with self.async_session() as session:
             skipped = []
@@ -229,6 +245,14 @@ class SipAttemptClient(BaseDBClient):
                         Attempt.state == "queued",
                         Run.mode == provider,
                         Attempt.id.not_in(skipped),
+                        *(
+                            [
+                                Attempt.id.startswith(prefix),
+                                func.length(Attempt.id) == len(prefix) + 32,
+                            ]
+                            if prefix
+                            else []
+                        ),
                     )
                     .order_by(Attempt.dial_before)
                     .limit(1)
@@ -392,15 +416,18 @@ class SipAttemptClient(BaseDBClient):
             return row
 
     async def defer_undialed_sip(self, key):
-        """Return a still-valid contact only if the worker never claimed it."""
+        """Return a still-valid contact only on definite pre-INVITE evidence."""
         async with self.async_session() as session:
             row = await session.scalar(
                 select(Attempt)
                 .where(
                     Attempt.id == key,
                     Attempt.state == "ended",
-                    Attempt.worker_id.is_(None),
-                    Attempt.end_reason.in_(("expired", "paused", "deferred")),
+                    or_(
+                        Attempt.worker_id.is_(None)
+                        & Attempt.end_reason.in_(("expired", "paused")),
+                        Attempt.end_reason.in_(("unplaced", "deferred")),
+                    ),
                     Attempt.cancel_requested.is_(False),
                 )
                 .with_for_update()

@@ -101,6 +101,38 @@ it("requires explicit transfer limits and can turn them back off", async () => {
   ]);
 });
 
+it("previews the selected receiver and requires an explicit egress update", async () => {
+  const endpoints = { east: "8.8.8.8:5060", west: "8.8.4.4:5080" };
+  const egress = ["8.8.4.4", "8.8.8.8"];
+  mocks.status.mockResolvedValue({ data: {
+    ...status, endpoints, egress, trunks: { west: "other" },
+    previous_egress: ["8.8.8.8"], outbound_id: "outbound",
+  } });
+  render(<DidwwSetupCard {...props} />);
+  fireEvent.change(await screen.findByLabelText("Receiver endpoint"), { target: { value: "west" } });
+  fireEvent.change(screen.getByLabelText("Setup number"), { target: { value: "9" } });
+  expect(screen.getByText("Trunk: other")).toBeTruthy();
+  expect(mocks.action).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Confirm IP changes"));
+  await waitFor(() => expect(mocks.action).toHaveBeenCalledWith(expect.objectContaining({
+    body: { action: "sync_egress", egress, confirmation: "outbound:8.8.8.8" },
+  })));
+});
+
+it("offers recovery after reverting to the last verified egress", async () => {
+  const egress = ["8.8.8.8"];
+  mocks.status.mockResolvedValue({ data: {
+    ...status, endpoints: { east: "8.8.8.8:5060" }, egress, trunks: {},
+    previous_egress: egress, pending_egress: ["8.8.4.4"], outbound_id: "outbound",
+  } });
+  render(<DidwwSetupCard {...props} />);
+  expect(await screen.findByText(/Pending IP change: 8.8.4.4/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Confirm IP changes"));
+  await waitFor(() => expect(mocks.action).toHaveBeenCalledWith(expect.objectContaining({
+    body: { action: "sync_egress", egress, confirmation: "outbound:8.8.8.8" },
+  })));
+});
+
 it("disables confirmation before deployment", async () => {
   const blocked = { ...status, routing_enabled: false };
   mocks.status.mockResolvedValue({ data: blocked });

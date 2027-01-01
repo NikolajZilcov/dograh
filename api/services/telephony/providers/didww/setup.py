@@ -2,12 +2,12 @@
 
 import hashlib
 import json
-import os
 import re
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from api.services.sip_runtime.config import deployment
 from api.services.telephony.registry import ProviderSetupChecklist, SetupStep
 
 E164 = re.compile(r"\+[1-9][0-9]{6,14}")
@@ -48,15 +48,8 @@ def transfer_policy(credentials):
     return None
 
 
-def loopback_port():
-    value = os.getenv("DOGRAH_DIDWW_LOOPBACK_PORT", "")
-    if (
-        os.getenv("DOGRAH_SIP_ENABLED") == "1"
-        and re.fullmatch("[0-9]{1,5}", value)
-        and 0 < int(value) <= 65535
-    ):
-        return int(value)
-    return None
+def calling_enabled():
+    return deployment().outbound
 
 
 def sip_pair(credentials, direction):
@@ -82,8 +75,21 @@ def sip_pair(credentials, direction):
     return None
 
 
+def egress_verified(credentials):
+    config = deployment()
+    trunk = credentials.get("didww_setup", {}).get("outbound", {})
+    return (
+        not trunk
+        or not config.endpoints
+        or (
+            not trunk.get("pending_egress")
+            and trunk.get("egress", [trunk.get("ip")]) == config.egress
+        )
+    )
+
+
 def eligible_number(credentials, numbers):
-    if not sip_pair(credentials, "outbound"):
+    if not sip_pair(credentials, "outbound") or not egress_verified(credentials):
         return None
     trunk = credentials.get("didww_setup", {}).get("outbound", {})
     for number in numbers:
@@ -108,6 +114,9 @@ def approval_key(credentials, address):
         sip_pair(credentials, "outbound"),
         address,
     ]
+    config = deployment()
+    if config.endpoints:
+        binding.extend([config.mode, config.egress])
     return hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
 
 
@@ -117,6 +126,7 @@ def approved_address(credentials, numbers=None):
     address = approval.get("address")
     if (
         not address
+        or not egress_verified(credentials)
         or not sip_pair(credentials, "outbound")
         or approval.get("key") != approval_key(credentials, address)
     ):
@@ -132,9 +142,38 @@ def approved_address(credentials, numbers=None):
     return address
 
 
+def receiver_for(setup, endpoint):
+    legacy = setup.get("inbound", {})
+    if not endpoint:
+        return legacy
+    item = setup.get("receivers", {}).get(endpoint.id, legacy)
+    if item.get("ip") == endpoint.address and item.get("port", 5060) == endpoint.port:
+        return item
+    return {}
+
+
+def assigned_receiver(state, endpoint, number):
+    item = receiver_for(state, endpoint)
+    receipt = state.get("receipts", {}).get(number.address_normalized, {})
+    if (
+        item.get("verified")
+        and receipt.get("target") == item["id"]
+        and receipt.get("number") == number.id
+    ):
+        return item
+    return None
+
+
 def checklist(credentials, local):
     state = credentials.get("didww_setup", {})
+    config = deployment()
     inbound = state.get("inbound", {})
+    has_inbound = bool(
+        inbound.get("verified")
+        or credentials.get("inbound_password")
+        or any(item.get("verified") for item in state.get("receivers", {}).values())
+    )
+    receiver_enabled = config.mode == "public" and config.inbound
     approved = approved_address(credentials, local.active_numbers)
     return ProviderSetupChecklist.from_steps(
         [
@@ -142,7 +181,7 @@ def checklist(credentials, local):
                 "inbound_trunk",
                 "Inbound · SIP credentials",
                 "Prepare a trunk below or enter your inbound digest credentials in Edit.",
-                bool(inbound.get("verified") or credentials.get("inbound_password")),
+                has_inbound,
             ),
             SetupStep(
                 "agent",
@@ -152,9 +191,9 @@ def checklist(credentials, local):
             ),
             SetupStep(
                 "inbound_runtime",
-                "Inbound · Not connected",
-                "Wait for a public Dograh SIP receiver before routing any DID.",
-                False,
+                "Inbound · SIP receiver",
+                "Verify the target receiver and carrier routing for each DID.",
+                receiver_enabled,
             ),
             SetupStep(
                 "caller_id",
@@ -179,13 +218,22 @@ def checklist(credentials, local):
             ),
             SetupStep(
                 "outbound_runtime",
-                "Outbound · Local test peer only",
-                "Enable an isolated loopback peer for testing. Live calling is not connected.",
-                bool(loopback_port()),
+                "Outbound · SIP worker",
+                "Enable the configured SIP deployment and verify its outbound readiness.",
+                calling_enabled(),
                 True,
             ),
         ],
-        ready_for_inbound=False,
-        test_only=True,
+        ready_for_inbound=bool(
+            receiver_enabled
+            and has_inbound
+            and local.inbound_routed_phone_number_count
+            and any(
+                n.inbound_workflow_id and assigned_receiver(state, endpoint, n)
+                for n in local.active_numbers
+                for endpoint in config.endpoints
+            )
+        ),
+        test_only=deployment().mode != "public",
         required_caller_id=state["approval"]["number_id"] if approved else None,
     )

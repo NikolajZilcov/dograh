@@ -856,7 +856,8 @@ def test_workflow_uuid_route_rejects_archived_workflows():
     assert not mock_db.create_workflow_run.called
 
 
-async def test_callback_url_failure_closes_run_and_releases_slot(monkeypatch):
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_unsubmitted_call_closes_run_and_releases_slot(monkeypatch, cancelled):
     from api.routes import public_agent as route
 
     target = ResolvedAgentTarget(
@@ -884,7 +885,20 @@ async def test_callback_url_failure_closes_run_and_releases_slot(monkeypatch):
     monkeypatch.setattr(
         route, "get_backend_endpoints", AsyncMock(side_effect=ValueError("unavailable"))
     )
-    with pytest.raises(ValueError, match="unavailable"):
+    from api.services.telephony.outbound_call import PlacementCancelled
+
+    if cancelled:
+        monkeypatch.setattr("api.services.call_concurrency.call_concurrency", slots)
+        monkeypatch.setattr(
+            "api.services.workflow_run_failure.mark_workflow_run_failed", failed
+        )
+        monkeypatch.setattr(
+            route,
+            "get_backend_endpoints",
+            AsyncMock(return_value=("https://api.invalid", None)),
+        )
+        provider.initiate_call.side_effect = PlacementCancelled
+    with pytest.raises(PlacementCancelled if cancelled else ValueError):
         await _execute_resolved_target(
             target,
             TriggerCallRequest(phone_number="+15555555555"),
@@ -892,8 +906,15 @@ async def test_callback_url_failure_closes_run_and_releases_slot(monkeypatch):
             api_key_id=1,
             api_key_created_by=99,
         )
-    failed.assert_awaited_once_with(
-        31, "Could not resolve the call callback URL", only_if_unfinished=True
+    message = (
+        "Call cancelled before submission"
+        if cancelled
+        else "Could not resolve the call callback URL"
     )
+    failed.assert_awaited_once_with(31, message, only_if_unfinished=True)
     slots.release_workflow_run_slot.assert_awaited_once_with(31)
-    provider.initiate_call.assert_not_awaited()
+    db.record_uncertain_outbound_call.assert_not_awaited()
+    if cancelled:
+        provider.initiate_call.assert_awaited_once()
+    else:
+        provider.initiate_call.assert_not_awaited()

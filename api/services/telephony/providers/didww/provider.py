@@ -4,6 +4,7 @@ from uuid import uuid4
 
 import httpx
 
+from api.services.sip_runtime.config import deployment
 from api.services.telephony.base import (
     CallInitiationResult,
     CallInitiationUncertainError,
@@ -14,8 +15,9 @@ from api.services.telephony.base import (
     TelephonyProvider,
 )
 
+from . import presence
 from .client import Client, DidwwError, address, require_valid
-from .setup import E164, approved_address, loopback_port, transfer_policy
+from .setup import E164, approved_address, calling_enabled, transfer_policy
 
 
 async def unavailable(*args, **kwargs):
@@ -87,7 +89,7 @@ class DidwwProvider(TelephonyProvider):
 
     def validate_config(self):
         return bool(
-            self.org and self.config_id and loopback_port() and self.from_numbers
+            self.org and self.config_id and calling_enabled() and self.from_numbers
         )
 
     async def initiate_call(
@@ -103,10 +105,11 @@ class DidwwProvider(TelephonyProvider):
     ):
         from api.db import db_client
         from api.db.sip_attempt_client import SipAdmissionDeferred
+        from api.services.telephony.outbound_call import PlacementCancelled
         from api.tasks.arq import get_arq_redis
 
         if not self.validate_config():
-            raise CallNotSubmittedError("DIDWW local testing is unavailable.")
+            raise CallNotSubmittedError("DIDWW calling is unavailable.")
         if (
             not attempt_id
             or not workflow_run_id
@@ -117,16 +120,26 @@ class DidwwProvider(TelephonyProvider):
             raise ValueError(
                 "Invalid DIDWW call configuration, destination or caller ID"
             )
+        config = deployment()
+        owners = None
         try:
             async with asyncio.timeout(2):
                 redis = await get_arq_redis()
-                capacity = int(await redis.get(f"sip:didww:loopback:{loopback_port()}"))
-                online = 1 <= capacity <= 32
+                if config.endpoints:
+                    live = await presence.available(redis, config)
+                    owners = {r["owner"] for r in live.values()}
+                    capacity = sum(r["capacity"] for r in live.values())
+                    online = capacity > 0
+                else:
+                    capacity = int(await redis.get(f"sip:didww:loopback:{config.port}"))
+                    online = 1 <= capacity <= 32
+        except asyncio.CancelledError:
+            raise PlacementCancelled from None
         except Exception:  # noqa: BLE001 - no submission occurred
             online = False
         if not online:
-            raise CallNotSubmittedError("DIDWW test worker unavailable")
-        key = "didww-out-" + uuid4().hex
+            raise CallNotSubmittedError("DIDWW worker unavailable")
+        key = config.prefix + uuid4().hex
         caller = self.from_numbers[0]
         submission = asyncio.create_task(
             db_client.submit_sip(
@@ -139,12 +152,15 @@ class DidwwProvider(TelephonyProvider):
                 caller,
                 to_number,
                 capacity,
+                owners,
             )
         )
         try:
             await asyncio.shield(submission)
         except asyncio.CancelledError:
-            await asyncio.gather(submission, return_exceptions=True)
+            (result,) = await asyncio.gather(submission, return_exceptions=True)
+            if isinstance(result, SipAdmissionDeferred):
+                raise PlacementCancelled from None
             raise
         except SipAdmissionDeferred:
             raise CallNotSubmittedError("SIP admission deferred") from None

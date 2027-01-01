@@ -945,12 +945,14 @@ class WorkflowRunClient(BaseDBClient):
                 or (
                     run.campaign_id is not None
                     and (run.logs or {}).get("provider_terminated") is not True
+                    and (run.logs or {}).get("sip_local_loss") is not True
                 )
                 or (run.gathered_context or {}).get("call_id") != expected_call_id
                 or (
                     expected_call_id is None
                     and run.mode != WorkflowRunMode.SMALLWEBRTC.value
                     and (run.logs or {}).get("provider_terminated") is not True
+                    and (run.logs or {}).get("sip_local_loss") is not True
                     and (
                         run.state != WorkflowRunState.INITIALIZED.value
                         or run.call_type != CallType.OUTBOUND.value
@@ -1047,7 +1049,10 @@ class WorkflowRunClient(BaseDBClient):
                     }
                 run.logs = {**run.logs, **logs}
                 if (
-                    logs.get("provider_terminated") is True
+                    (
+                        logs.get("provider_terminated") is True
+                        or logs.get("sip_local_loss") is True
+                    )
                     and not run.is_completed
                     and (
                         run.campaign_id is not None

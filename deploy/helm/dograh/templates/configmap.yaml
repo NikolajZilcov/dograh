@@ -6,6 +6,14 @@ metadata:
   labels:
     {{- include "dograh.labels" . | nindent 4 }}
 data:
+  {{- if (.Values.sip | default dict).enabled }}
+  DOGRAH_SIP_ENABLED: "1"
+  DOGRAH_SIP_MODE: {{ .Values.sip.mode | quote }}
+  DOGRAH_SIP_ENDPOINTS: {{ .Values.sip.endpoints | toJson | quote }}
+  DOGRAH_SIP_PEER_PORT: {{ .Values.sip.peerPort | quote }}
+  DOGRAH_DIDWW_RECEIVER_READY: {{ ternary "1" "0" .Values.sip.receiverReady | quote }}
+  DOGRAH_DIDWW_OUTBOUND_READY: {{ ternary "1" "0" .Values.sip.outboundReady | quote }}
+  {{- end }}
   ENVIRONMENT: {{ .Values.config.environment | quote }}
   LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   BACKEND_API_ENDPOINT: {{ .Values.config.backendApiEndpoint | quote }}

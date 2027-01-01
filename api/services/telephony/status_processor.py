@@ -105,6 +105,7 @@ async def _process_status_update(
     status: StatusCallbackRequest,
     *,
     connected_interruption: bool = False,
+    local_loss: bool = False,
 ):
     """Process status updates from telephony providers.
 
@@ -141,7 +142,7 @@ async def _process_status_update(
     ):
         # Persist the verified end of the phone leg independently of the
         # pipeline's result. The media worker may have exited without saving it.
-        logs["provider_terminated"] = True
+        logs["sip_local_loss" if local_loss else "provider_terminated"] = True
         # Keep normalized fields separate from provider extras. A worker may
         # stop before scheduling a retry or saving the final disposition.
         logs["terminal_call"] = {
@@ -247,7 +248,8 @@ async def _process_status_update(
         await campaign_call_dispatcher.release_call_slot(workflow_run_id)
 
         if (
-            normalized_status in RETRYABLE_NOT_CONNECTED_STATUSES
+            not local_loss
+            and normalized_status in RETRYABLE_NOT_CONNECTED_STATUSES
             and workflow_run.campaign_id
         ):
             # Persist the retry before making this run terminal. Completion

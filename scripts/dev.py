@@ -1739,6 +1739,8 @@ def build_procs(ident: dict, env: dict, ui_env_over: dict) -> list[Proc]:
         ),
     ]
     if env.get("DOGRAH_SIP_ENABLED") == "1":
+        if env.get("DOGRAH_SIP_MODE", "loopback") != "loopback":
+            raise ValueError("Local development supports SIP loopback only")
         procs.append(
             Proc("sip", [py, "-m", "api.services.sip_runtime"], ROOT, env, COLORS[3])
         )
@@ -1968,7 +1970,7 @@ def cmd_up(args) -> int:
             say("\n" + _c("33", "stopping…"))
             for p in procs + tunnels:
                 p.stop()
-            deadline = time.time() + 8
+            deadline = time.time() + (15 if any(p.name == "sip" for p in procs) else 8)
             for p in procs + tunnels:
                 while p.p and p.p.poll() is None and time.time() < deadline:
                     time.sleep(0.1)
@@ -2168,7 +2170,7 @@ def cmd_down(args) -> int:
             os.kill(s["pid"], signal.SIGTERM)
         except ProcessLookupError:
             pass
-        deadline = time.time() + 15
+        deadline = time.time() + 20
         while pid_alive(s["pid"]) and time.time() < deadline:
             time.sleep(0.2)
         ok(f"stopped checkout '{s.get('slug')}'")

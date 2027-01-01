@@ -126,7 +126,15 @@ def test_initiate_call_rejects_incomplete_setup_before_run_creation():
 
 @pytest.mark.parametrize(
     "outcome",
-    ["success", "uncertain", "auth_error", "metadata_error", "offline", "invalid"],
+    [
+        "success",
+        "uncertain",
+        "auth_error",
+        "metadata_error",
+        "offline",
+        "invalid",
+        "cancelled",
+    ],
 )
 def test_initiate_call_uses_authenticated_user_for_shared_org_workflow(outcome):
     from fastapi import HTTPException
@@ -205,6 +213,35 @@ def test_initiate_call_uses_authenticated_user_for_shared_org_workflow(outcome):
                 RuntimeError("write failed"),
                 None,
             ]
+
+        if outcome == "cancelled":
+            import asyncio
+
+            from api.routes.telephony import InitiateCallRequest, initiate_call
+            from api.services.telephony.outbound_call import PlacementCancelled
+
+            provider.initiate_call.side_effect = PlacementCancelled
+            with (
+                patch(
+                    "api.services.workflow_run_failure.mark_workflow_run_failed", fail
+                ),
+                patch(
+                    "api.services.call_concurrency.call_concurrency", mock_concurrency
+                ),
+                pytest.raises(PlacementCancelled),
+            ):
+                asyncio.run(
+                    initiate_call(
+                        InitiateCallRequest(
+                            workflow_id=workflow.id, phone_number="+15551234567"
+                        ),
+                        SimpleNamespace(id=7, selected_organization_id=11),
+                    )
+                )
+            fail.assert_awaited_once_with(501, ANY, only_if_unfinished=True)
+            mock_concurrency.release_workflow_run_slot.assert_awaited_once_with(501)
+            mock_db.record_uncertain_outbound_call.assert_not_awaited()
+            return
 
         response = client.post(
             "/telephony/initiate-call",

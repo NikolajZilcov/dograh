@@ -172,7 +172,7 @@ func TestMediaDestinations(t *testing.T) {
 		"c=IN IP4 127.0.0.1\r\nm=audio 65535 RTP/AVP 0":                      false,
 		"c=IN IP4 127.0.0.1\r\nm=audio 5000 RTP/AVP 0\r\nc=IN IP4 192.0.2.1": false,
 	} {
-		if localSDP(body) != valid {
+		if allowedSDP(body, fixture(t).network.MediaSources) != valid {
 			t.Errorf("unexpected admission: %q", body)
 		}
 	}

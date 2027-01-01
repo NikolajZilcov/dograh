@@ -1,0 +1,60 @@
+# Opt-in Linux host networking. Use with docker-compose.yaml --profile sip.
+# Require port-preserving routing and host firewall rules for the configured
+# UDP sources and ports. No SIP passwords belong in this file or endpoint JSON.
+x-sip: &sip
+  DOGRAH_SIP_ENABLED: "1"
+  DOGRAH_SIP_MODE: "${DOGRAH_SIP_MODE:?Choose isolated or public}"
+  DOGRAH_SIP_ENDPOINTS: "${DOGRAH_SIP_ENDPOINTS:?Set the endpoint map}"
+  DOGRAH_SIP_PEER_PORT: "${DOGRAH_SIP_PEER_PORT:?Set the SIP peer port}"
+  DOGRAH_DIDWW_RECEIVER_READY: "${DOGRAH_DIDWW_RECEIVER_READY:-0}"
+  DOGRAH_DIDWW_OUTBOUND_READY: "${DOGRAH_DIDWW_OUTBOUND_READY:-0}"
+
+services:
+  postgres:
+    ports: !override ["127.0.0.1:5432:5432"]
+  redis:
+    ports: !override ["127.0.0.1:6379:6379"]
+  api:
+    environment: *sip
+  sip-worker:
+    network_mode: host
+    stop_grace_period: 1275s
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio: {condition: service_healthy}
+    environment:
+      <<: *sip
+      DOGRAH_SIP_NODE: "${DOGRAH_SIP_NODE:?Select the endpoint node}"
+      DOGRAH_SIP_BIND: "${DOGRAH_SIP_BIND:-}"
+      DOGRAH_SIP_PEER: "${DOGRAH_SIP_PEER:?Set the SIP peer IPv4}"
+      DOGRAH_SIP_SIGNAL_SOURCES: "${DOGRAH_SIP_SIGNAL_SOURCES:?Set SIP CIDRs}"
+      DOGRAH_SIP_MEDIA_SOURCES: "${DOGRAH_SIP_MEDIA_SOURCES:?Set media CIDRs}"
+      DOGRAH_SIP_RTP_START: "${DOGRAH_SIP_RTP_START:-20000}"
+      DOGRAH_SIP_RTP_END: "${DOGRAH_SIP_RTP_END:-20019}"
+      DOGRAH_SIP_CAPACITY: "${DOGRAH_SIP_CAPACITY:-2}"
+      DOGRAH_SIP_DRAIN_SECONDS: "1200"
+      ENVIRONMENT: "${ENVIRONMENT:-local}"
+      LOG_LEVEL: "INFO"
+      BACKEND_API_ENDPOINT: "${BACKEND_API_ENDPOINT:-}"
+      ENABLE_AWS_S3: "${ENABLE_AWS_S3:-false}"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
+      AWS_SESSION_TOKEN: "${AWS_SESSION_TOKEN:-}"
+      S3_BUCKET: "${S3_BUCKET:-}"
+      S3_REGION: "${S3_REGION:-us-east-1}"
+      S3_ENDPOINT_URL: "${S3_ENDPOINT_URL:-}"
+      S3_PUBLIC_ENDPOINT_URL: "${S3_PUBLIC_ENDPOINT_URL:-}"
+      S3_SIGNATURE_VERSION: "${S3_SIGNATURE_VERSION:-}"
+      S3_ADDRESSING_STYLE: "${S3_ADDRESSING_STYLE:-}"
+      DATABASE_URL: "postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:?Set database password}@127.0.0.1:5432/postgres"
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?Set Redis password}@127.0.0.1:6379"
+      MINIO_ENDPOINT: "127.0.0.1:9000"
+      MINIO_ACCESS_KEY: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_SECRET_KEY: "${MINIO_ROOT_PASSWORD:?Set storage password}"
+      MINIO_BUCKET: "voice-audio"
+      MINIO_SECURE: "false"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      MINIO_PUBLIC_ENDPOINT: "${MINIO_PUBLIC_ENDPOINT:-}"
+      DOGRAH_DEVOPS_SECRET: "${DOGRAH_DEVOPS_SECRET:-}"
+      OSS_JWT_SECRET: "${OSS_JWT_SECRET:?Set JWT secret}"

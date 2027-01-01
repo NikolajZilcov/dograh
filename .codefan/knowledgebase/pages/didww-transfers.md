@@ -1,6 +1,6 @@
 ---
 title: DIDWW phone transfers
-summary: How local-test DIDWW calls are handed to another phone number, covering authorization, the leg ledger, atomic handoff, the bridge, capacity, charging and known gaps.
+summary: How DIDWW calls are handed to another phone number, covering authorization, the leg ledger, atomic handoff, the bridge, capacity, charging and known gaps.
 category: telephony
 ---
 
@@ -8,8 +8,9 @@ category: telephony
 
 An agent can hand an inbound or outbound DIDWW call to an authorized phone
 number. The SIP worker dials a second leg and relays audio between the two
-parties; it does not use carrier REFER. **It works only against local peers**, like
-every call in [[didww-calls]]. No live transfer has been made.
+parties; it does not use carrier REFER. It needs outbound calling enabled in one of
+the modes in [[sip-deployment]], as for any outbound call in [[didww-calls]].
+**No live transfer has been made.**
 
 ## Where things live
 
@@ -28,7 +29,8 @@ table, and the Python worker needs the helper's new commands.
 
 ## Authorization
 
-Transfers are off until a policy is saved. Without one, `transfer_tool_enabled`
+Transfers are off until a policy is saved, and a new approval after a mode, egress
+or credential change clears it. Without one, `transfer_tool_enabled`
 hides transfer tools from the agent for that call. The policy is checked again
 when the tool runs and when the leg is reserved.
 
@@ -96,6 +98,7 @@ notification; other providers still use `call_transfer_manager.py`.
 - Agent duration stops at `handoff_at`, even while final extraction runs. Bridge
   time is not billed as agent time.
 - The bridged conversation is not recorded or transcribed.
+- A draining worker can still start a transfer for a call it already owns.
 
 ## Usage and recovery
 

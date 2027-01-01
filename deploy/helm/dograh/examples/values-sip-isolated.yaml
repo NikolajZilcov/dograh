@@ -1,0 +1,10 @@
+# Synthetic peers only. Replace addresses with private test node IPs.
+sip:
+  enabled: true
+  mode: isolated
+  peer: 10.1.0.10
+  signalSources: [10.1.0.10/32]
+  mediaSources: [10.1.0.10/32]
+  endpoints:
+    - {id: east, node: test-east, address: 10.1.0.11, media: 10.1.0.11, egress: 10.1.0.11, port: 5060}
+    - {id: west, node: test-west, address: 10.1.0.12, media: 10.1.0.12, egress: 10.1.0.12, port: 5060}
